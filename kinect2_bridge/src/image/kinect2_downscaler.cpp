@@ -14,11 +14,14 @@
 #include "kinect2_bridge/kinect2_definitions.h"
 
 #include <algorithm>
+
 #include <cv_bridge/cv_bridge.hpp>
 #include <image_transport/image_transport.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/opencv.hpp>
 #include <rclcpp/node.hpp>
+#include <rclcpp/qos.hpp>
+#include <rmw/qos_profiles.h>
 #include <sensor_msgs/image_encodings.hpp>
 #include <std_msgs/msg/header.hpp>
 
@@ -40,13 +43,18 @@ bool Kinect2Downscaler::start()
 
   node.get_parameter_or("base_name", base_name, std::string(K2_DEFAULT_NS));
 
-  publisher = image_transport::create_publisher(&node, base_name + K2_TOPIC_SD + K2_TOPIC_IMAGE_COLOR);
-  subscriber = image_transport::create_subscription(&node, base_name + K2_TOPIC_QHD + K2_TOPIC_IMAGE_COLOR,
-    [this](const auto& msg)
-    {
-      OnImage(msg);
-    },
-    "raw");
+#if __has_include(<image_transport/node_interfaces.hpp>)
+  const image_transport::RequiredInterfaces transport_node{node};
+  const rclcpp::QoS qos(rclcpp::QoSInitialization::from_rmw(rmw_qos_profile_default));
+#else
+  auto* transport_node = &node;
+  const auto& qos = rmw_qos_profile_default;
+#endif
+  publisher = image_transport::create_publisher(
+      transport_node, base_name + K2_TOPIC_SD + K2_TOPIC_IMAGE_COLOR, qos);
+  subscriber = image_transport::create_subscription(
+      transport_node, base_name + K2_TOPIC_QHD + K2_TOPIC_IMAGE_COLOR,
+      [this](const auto& msg) { OnImage(msg); }, "raw", qos);
 
   return true;
 }
