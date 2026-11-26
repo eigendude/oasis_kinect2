@@ -10,7 +10,10 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DBT_USE_DOUBLE_PRECISION -Wall")
 # Unused warnings
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wuninitialized -Winit-self -Wunused-function -Wunused-label -Wunused-variable -Wunused-but-set-variable -Wunused-but-set-parameter")
 # Additional warnings
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Warray-bounds -Wtype-limits -Wreturn-type -Wsequence-point -Wparentheses -Wmissing-braces -Wchar-subscripts -Wswitch -Wwrite-strings -Wenum-compare -Wempty-body -Wlogical-op")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Warray-bounds -Wtype-limits -Wreturn-type -Wsequence-point -Wparentheses -Wmissing-braces -Wchar-subscripts -Wswitch -Wwrite-strings -Wenum-compare -Wempty-body")
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wlogical-op")
+endif()
 
 # Check for C++17 support
 INCLUDE(CheckCXXCompilerFlag)
@@ -28,7 +31,7 @@ ENDIF()
 find_package(ament_cmake REQUIRED)
 find_package(compressed_depth_image_transport REQUIRED)
 find_package(cv_bridge REQUIRED)
-find_package(Eigen3)
+find_package(Eigen3 QUIET NO_MODULE)
 find_package(freenect2 REQUIRED HINTS "$ENV{HOME}/freenect2")
 find_package(image_transport REQUIRED)
 find_package(kinect2_registration REQUIRED)
@@ -63,7 +66,7 @@ set(KINECT2_DOWNSCALER_SOURCES
 set(KINECT2_BRIDGE_LIBRARIES
   ${compressed_depth_image_transport_LIBRARY}
   cv_bridge::cv_bridge
-  ${freenect2_LIBRARY}
+  ${freenect2_LIBRARIES}
   kinect2_registration::kinect2_registration
   ${LibUSB_LIBRARIES}
   ${OpenCV_LIBRARIES}
@@ -117,7 +120,7 @@ set(KINECT2_DOWNSCALER_AMENT_DEPENDS
 if(OpenCL_FOUND)
   add_definitions(-DDEPTH_REG_OPENCL)
 endif()
-if(EIGEN3_FOUND)
+if(TARGET Eigen3::Eigen)
   add_definitions(-DDEPTH_REG_CPU)
 endif()
 
