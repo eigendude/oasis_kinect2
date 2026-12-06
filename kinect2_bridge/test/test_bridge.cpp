@@ -4,10 +4,12 @@
 #include "fake_device.h"
 
 #include <gtest/gtest.h>
+#include <image_transport/image_transport.hpp>
 #include <kinect2_registration/kinect2_registration.h>
 #include <rclcpp/rclcpp.hpp>
 
 #include <cstring>
+#include <filesystem>
 #include <future>
 #include <unistd.h>
 
@@ -62,14 +64,14 @@ public:
   void checkRegisteredColor()
   {
     const cv::Mat depth(sizeIr, CV_32F, cv::Scalar(1000));
-    std::vector<Status> requested(COUNT, UNSUBCRIBED);
+    std::vector<bool> requested(COUNT, false);
     std::vector<cv::Mat> images(COUNT);
-    requested[COLOR_SD_RECT] = RAW;
+    requested[COLOR_SD_RECT] = true;
     processIrDepth(depth, images, requested);
-    EXPECT_EQ(UNSUBCRIBED, requested[COLOR_SD_RECT]);
+    EXPECT_FALSE(requested[COLOR_SD_RECT]);
     EXPECT_TRUE(images[COLOR_SD_RECT].empty());
 
-    requested[COLOR_SD_RECT] = RAW;
+    requested[COLOR_SD_RECT] = true;
     Frame input(sizeColor.width, sizeColor.height, 4);
     libfreenect2::FrameMap frames{{Frame::Color, &input}};
     cv::Mat pixels(sizeColor, CV_8UC4, input.data);
@@ -85,7 +87,7 @@ public:
     EXPECT_EQ(Frame::BGRX, format);
     EXPECT_EQ(cv::Vec4b(17, 42, 91, 0), cv::Mat(sizeIr, CV_8UC4, first.data).at<cv::Vec4b>(200, 200));
     processIrDepth(depth, images, requested);
-    EXPECT_EQ(RAW, requested[COLOR_SD_RECT]);
+    EXPECT_TRUE(requested[COLOR_SD_RECT]);
     EXPECT_EQ(cv::Vec3b(14, 32, 81), images[COLOR_SD_RECT].at<cv::Vec3b>(200, 200));
   }
 
@@ -139,6 +141,7 @@ void depthPair(DeviceState &state, float value = 1000, std::function<void()> rel
 {
   auto ir = std::make_unique<TestFrame>(Frame::Ir, nullptr);
   auto depth = std::make_unique<TestFrame>(Frame::Depth, std::move(released));
+  cv::Mat(424, 512, CV_32F, ir->data).setTo(500);
   cv::Mat(424, 512, CV_32F, depth->data).setTo(value);
   deliver(*state.depthListener, Frame::Ir, std::move(ir));
   deliver(*state.depthListener, Frame::Depth, std::move(depth));
@@ -163,6 +166,11 @@ protected:
 #endif
     node = std::make_shared<rclcpp::Node>("bridge_test", "/kinect_test_" + std::to_string(getpid()), options);
     bridge = std::make_unique<Kinect2BridgeTestDriver>(*node, hardware);
+  }
+  void useCalibrationFixture()
+  {
+    node->set_parameter(rclcpp::Parameter("calib_path",
+        (std::filesystem::path(__FILE__).parent_path() / "calib").string()));
   }
   template<typename Message>
   auto subscribe(const std::string &path)
@@ -358,6 +366,203 @@ TEST_F(BridgeTest, RegisteredColorRequiresValidPixelsAndSnapshotsTheirFormat)
   makeBridge();
   ASSERT_TRUE(bridge->start());
   bridge->checkRegisteredColor();
+}
+
+template<typename Predicate>
+bool waitUntil(Predicate ready)
+{
+  const auto deadline = std::chrono::steady_clock::now() + 4s;
+  while(!ready())
+  {
+    if(std::chrono::steady_clock::now() >= deadline)
+      return false;
+    std::this_thread::sleep_for(5ms);
+  }
+  return true;
+}
+
+template<typename Message>
+bool takeSample(const std::shared_ptr<rclcpp::Subscription<Message>> &subscription, Message &message)
+{
+  rclcpp::WaitSet wait;
+  wait.add_subscription(subscription);
+  rclcpp::MessageInfo info;
+  return wait.wait(4s).kind() == rclcpp::WaitResultKind::Ready && subscription->take(message, info);
+}
+
+void checkLayout(const Image &message, uint32_t width, uint32_t height, const char *encoding,
+                 unsigned bytesPerPixel, const char *frame)
+{
+  EXPECT_EQ(width, message.width);
+  EXPECT_EQ(height, message.height);
+  EXPECT_EQ(encoding, message.encoding);
+  EXPECT_EQ(0, message.is_bigendian);
+  EXPECT_EQ(width * bytesPerPixel, message.step);
+  EXPECT_EQ(static_cast<size_t>(message.step) * height, message.data.size());
+  EXPECT_EQ(frame, message.header.frame_id);
+  EXPECT_GT(rclcpp::Time(message.header.stamp).nanoseconds(), 0);
+}
+
+TEST_F(BridgeTest, TransportOnlySubscribersReconnectAndPreserveDepthAndInfrared)
+{
+  makeBridge();
+  ASSERT_TRUE(bridge->start());
+  auto reader = std::make_shared<rclcpp::Node>("transport_reader", node->get_namespace());
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(reader);
+  const uint16_t values[] = {0, 257, 19000, 65535};
+  for(const bool infrared : {false, true, false})
+  {
+    SCOPED_TRACE(infrared ? "IR PNG" : "depth PNG");
+    const std::string topic = infrared ? "kinect2/sd/image_ir" : "kinect2/sd/image_depth";
+    Image::ConstSharedPtr sample;
+    auto sub = image_transport::create_subscription(*reader, topic,
+        [&](const Image::ConstSharedPtr &message) { sample = message; },
+        infrared ? "compressed" : "compressedDepth", rclcpp::QoS(2), rclcpp::SubscriptionOptions());
+    EXPECT_EQ(0u, node->count_subscribers(topic));
+    ASSERT_TRUE(waitUntil([&] { fire(bridge->statusTimer()); return hardware.depth; }));
+    EXPECT_FALSE(hardware.color);
+
+    auto ir = std::make_unique<TestFrame>(Frame::Ir, nullptr);
+    auto depth = std::make_unique<TestFrame>(Frame::Depth, nullptr);
+    cv::Mat irPixels(424, 512, CV_32F, ir->data), depthPixels(424, 512, CV_32F, depth->data);
+    irPixels.setTo(47);
+    depthPixels.setTo(1250);
+    auto &input = infrared ? irPixels : depthPixels;
+    for(int i = 0; i < 4; ++i)
+      input.at<float>(0, 511 - i) = values[i];
+    deliver(*hardware.depthListener, Frame::Ir, std::move(ir));
+    deliver(*hardware.depthListener, Frame::Depth, std::move(depth));
+    ASSERT_TRUE(waitUntil([&] { executor.spin_some(); return static_cast<bool>(sample); }));
+    checkLayout(*sample, 512, 424, infrared ? "mono16" : "16UC1", 2, "kinect2_ir_optical_frame");
+    ASSERT_GE(sample->data.size(), sizeof(values));
+    uint16_t decoded[4];
+    std::memcpy(decoded, sample->data.data(), sizeof(decoded));
+    for(int i = 0; i < 4; ++i)
+      EXPECT_EQ(values[i], decoded[i]) << "pixel " << i;
+    sub.shutdown();
+    ASSERT_TRUE(waitUntil([&] { fire(bridge->statusTimer()); return !hardware.depth; }));
+  }
+}
+
+TEST_F(BridgeTest, CompressedRegisteredColorAloneEnablesBothSources)
+{
+  makeBridge();
+  ASSERT_TRUE(bridge->start());
+  auto reader = std::make_shared<rclcpp::Node>("registered_color_reader", node->get_namespace());
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(reader);
+  Image::ConstSharedPtr sample;
+  auto sub = image_transport::create_subscription(*reader, "kinect2/sd/image_color_rect",
+      [&](const Image::ConstSharedPtr &message) { sample = message; },
+      "compressed", rclcpp::QoS(2), rclcpp::SubscriptionOptions());
+  EXPECT_EQ(0u, node->count_subscribers("kinect2/sd/image_color_rect"));
+  ASSERT_TRUE(waitUntil([&] { fire(bridge->statusTimer()); return hardware.depth && hardware.color; }));
+  auto input = std::make_unique<TestFrame>(Frame::Color, nullptr);
+  cv::Mat(1080, 1920, CV_8UC4, input->data).setTo(cv::Scalar(20, 100, 180, 0));
+  deliver(*hardware.colorListener, Frame::Color, std::move(input));
+  ASSERT_TRUE(bridge->waitPublished(true, 1));
+  depthPair(hardware);
+  ASSERT_TRUE(waitUntil([&] { executor.spin_some(); return static_cast<bool>(sample); }));
+  checkLayout(*sample, 512, 424, "bgr8", 3, "kinect2_ir_optical_frame");
+  const size_t offset = 200 * sample->step + 200 * 3;
+  ASSERT_GE(sample->data.size(), offset + 3);
+  EXPECT_NEAR(20, sample->data.data()[offset], 3);
+  EXPECT_NEAR(100, sample->data.data()[offset + 1], 3);
+  EXPECT_NEAR(180, sample->data.data()[offset + 2], 3);
+}
+
+TEST_F(BridgeTest, RectifiedRgbAndMonoSampleTheCalibratedCoordinates)
+{
+  makeBridge();
+  useCalibrationFixture();
+  ASSERT_TRUE(bridge->start());
+  auto raw = subscribe<Image>("hd/image_color");
+  auto rect = subscribe<Image>("hd/image_color_rect");
+  auto reader = std::make_shared<rclcpp::Node>("gray_reader", node->get_namespace());
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(reader);
+  Image::ConstSharedPtr gray;
+  auto mono = image_transport::create_subscription(*reader, "kinect2/qhd/image_mono_rect",
+      [&](const Image::ConstSharedPtr &message) { gray = message; },
+      "compressed", rclcpp::QoS(2), rclcpp::SubscriptionOptions());
+  ASSERT_TRUE(waitUntil([&] { return mono.getNumPublishers() == 1; }));
+  fire(bridge->statusTimer());
+  ASSERT_TRUE(hardware.color);
+  EXPECT_FALSE(hardware.depth);
+
+  auto input = std::make_unique<TestFrame>(Frame::Color, nullptr);
+  cv::Mat pixels(1080, 1920, CV_8UC4, input->data);
+  pixels.setTo(cv::Scalar(25, 25, 25, 0));
+  // The published raw image is mirrored. Its x=32 lies inside this stripe.
+  pixels.colRange(1920 - 42, 1920 - 22).setTo(cv::Scalar(20, 100, 180, 0));
+  deliver(*hardware.colorListener, Frame::Color, std::move(input));
+  Image rawFrame, rectFrame;
+  ASSERT_TRUE(takeSample(raw, rawFrame));
+  ASSERT_TRUE(takeSample(rect, rectFrame));
+  ASSERT_TRUE(waitUntil([&] { executor.spin_some(); return static_cast<bool>(gray); }));
+  checkLayout(rawFrame, 1920, 1080, "bgr8", 3, "kinect2_rgb_optical_frame");
+  checkLayout(rectFrame, 1920, 1080, "bgr8", 3, "kinect2_rgb_optical_frame");
+  checkLayout(*gray, 960, 540, "mono8", 1, "kinect2_rgb_optical_frame");
+  EXPECT_EQ(rawFrame.header, rectFrame.header);
+  EXPECT_EQ(rawFrame.header, gray->header);
+  const size_t offset = 540 * 1920 * 3 + 160 * 3;
+  ASSERT_GE(rawFrame.data.size(), offset + 3);
+  ASSERT_GE(rectFrame.data.size(), offset + 3);
+  const uint8_t background[] = {25, 25, 25}, stripe[] = {20, 100, 180};
+  EXPECT_EQ(0, std::memcmp(background, rawFrame.data.data() + offset, 3));
+  EXPECT_EQ(0, std::memcmp(stripe, rectFrame.data.data() + offset, 3));
+  ASSERT_GT(gray->data.size(), 270 * 960u + 80);
+  EXPECT_NEAR(115, gray->data.data()[270 * 960 + 80], 3);
+}
+
+TEST_F(BridgeTest, RegisteredDepthCarriesItsAcquisitionAndColorGeometryWithoutColor)
+{
+  makeBridge();
+  useCalibrationFixture();
+  ASSERT_TRUE(bridge->start());
+  auto raw = subscribe<Image>("sd/image_depth");
+  auto sdInfo = subscribe<Info>("sd/camera_info");
+  auto qhd = subscribe<Image>("qhd/image_depth_rect");
+  auto qhdInfo = subscribe<Info>("qhd/depth_camera_info");
+  auto hd = subscribe<Image>("hd/image_depth_rect");
+  auto hdInfo = subscribe<Info>("hd/depth_camera_info");
+  fire(bridge->statusTimer());
+  ASSERT_TRUE(hardware.depth);
+  ASSERT_FALSE(hardware.color);
+  depthPair(hardware, 2500);
+  Image rawFrame, qhdFrame, hdFrame;
+  Info sd, qhdModel, hdModel;
+  ASSERT_TRUE(takeSample(raw, rawFrame));
+  ASSERT_TRUE(takeSample(qhd, qhdFrame));
+  ASSERT_TRUE(takeSample(hd, hdFrame));
+  ASSERT_TRUE(takeSample(sdInfo, sd));
+  ASSERT_TRUE(takeSample(qhdInfo, qhdModel));
+  ASSERT_TRUE(takeSample(hdInfo, hdModel));
+  checkLayout(rawFrame, 512, 424, "16UC1", 2, "kinect2_ir_optical_frame");
+  checkLayout(qhdFrame, 960, 540, "16UC1", 2, "kinect2_rgb_optical_frame");
+  checkLayout(hdFrame, 1920, 1080, "16UC1", 2, "kinect2_rgb_optical_frame");
+  EXPECT_EQ(rawFrame.header.stamp, hdFrame.header.stamp);
+  EXPECT_EQ(rawFrame.header.stamp, qhdFrame.header.stamp);
+  auto checkInfo = [](const Info &info, const Image &image, double fx, double cx, double cy) {
+    EXPECT_EQ(image.header, info.header);
+    EXPECT_EQ(image.width, info.width);
+    EXPECT_EQ(image.height, info.height);
+    EXPECT_DOUBLE_EQ(fx, info.k[0]);
+    EXPECT_DOUBLE_EQ(cx, info.k[2]);
+    EXPECT_DOUBLE_EQ(cy, info.k[5]);
+    EXPECT_DOUBLE_EQ(fx, info.p[0]);
+    EXPECT_DOUBLE_EQ(cx, info.p[2]);
+    EXPECT_DOUBLE_EQ(cy, info.p[6]);
+  };
+  checkInfo(sd, rawFrame, 365, 256, 212);
+  checkInfo(qhdModel, qhdFrame, 500, 480, 270);
+  checkInfo(hdModel, hdFrame, 1000, 960, 540);
+  for(const auto *registered : {&qhdModel, &hdModel})
+  {
+    EXPECT_EQ("plumb_bob", registered->distortion_model);
+    EXPECT_EQ(std::vector<double>(5, 0.0), registered->d);
+  }
 }
 
 class PausedRegistration : public DepthRegistration

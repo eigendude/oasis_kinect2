@@ -29,7 +29,6 @@ ENDIF()
 ################################################################################
 
 find_package(ament_cmake REQUIRED)
-find_package(compressed_depth_image_transport REQUIRED)
 find_package(cv_bridge REQUIRED)
 find_package(Eigen3 QUIET NO_MODULE)
 find_package(freenect2 REQUIRED HINTS "$ENV{HOME}/freenect2")
@@ -38,6 +37,7 @@ find_package(kinect2_registration REQUIRED)
 find_package(LibUSB REQUIRED) # TODO: This should come from libfreenect2
 find_package(OpenCL)
 find_package(OpenCV REQUIRED)
+find_package(rcl_interfaces REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(rcutils REQUIRED)
@@ -52,7 +52,6 @@ find_package(TurboJPEG REQUIRED) # TODO: This should come from libfreenect2
 
 set(KINECT2_BRIDGE_SOURCES
   src/bridge/kinect2_bridge.cpp
-  src/utils/time_utils.cpp
 )
 
 set(KINECT2_DOWNSCALER_SOURCES
@@ -64,13 +63,14 @@ set(KINECT2_DOWNSCALER_SOURCES
 ################################################################################
 
 set(KINECT2_BRIDGE_LIBRARIES
-  ${compressed_depth_image_transport_LIBRARY}
   cv_bridge::cv_bridge
   ${freenect2_LIBRARIES}
+  image_transport::image_transport
   kinect2_registration::kinect2_registration
   ${LibUSB_LIBRARIES}
   ${OpenCV_LIBRARIES}
   pthread
+  ${rcl_interfaces_TARGETS}
   rclcpp::rclcpp
   rcutils::rcutils
   ${sensor_msgs_TARGETS}
@@ -94,9 +94,10 @@ SET(KINECT2_DOWNSCALER_LIBRARIES
 ################################################################################
 
 set(KINECT2_BRIDGE_AMENT_DEPENDS
-  compressed_depth_image_transport
+  image_transport
   cv_bridge
   kinect2_registration
+  rcl_interfaces
   rclcpp
   rcutils
   sensor_msgs
@@ -249,9 +250,18 @@ install(DIRECTORY
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  find_package(class_loader REQUIRED)
   ament_add_gtest(test_bridge test/test_bridge.cpp TIMEOUT 90)
   if(TARGET test_bridge)
     target_link_libraries(test_bridge kinect2_bridge_component)
+  endif()
+
+  ament_add_gtest(test_component test/test_component.cpp)
+  if(TARGET test_component)
+    target_link_libraries(test_component class_loader::class_loader rclcpp_components::component)
+    target_compile_definitions(test_component PRIVATE
+      KINECT_COMPONENT_LIBRARY="$<TARGET_FILE:kinect2_bridge_component>")
+    add_dependencies(test_component kinect2_bridge_component)
   endif()
 
   find_package(ament_lint_auto REQUIRED)

@@ -12,13 +12,14 @@
 #include "kinect2_bridge.h"
 
 #include "kinect2_bridge/kinect2_definitions.h"
-#include "utils/time_utils.h"
 
-#include <compressed_depth_image_transport/compression_common.hpp>
+#include <cv_bridge/cv_bridge.hpp>
+#include <image_transport/image_transport.hpp>
 #include <kinect2_registration/kinect2_console.h>
 #include <kinect2_registration/kinect2_registration.h>
 #include <libfreenect2/config.h>
 #include <opencv2/opencv.hpp>
+#include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <rclcpp/create_timer.hpp>
 #include <rclcpp/node.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -27,7 +28,9 @@
 #include <std_msgs/msg/header.hpp>
 //#include <tf/transform_broadcaster.h> // TODO: tf2
 
+#include <algorithm>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <stdio.h>
@@ -91,14 +94,15 @@ Kinect2Bridge::Kinect2Bridge(rclcpp::Node& node)
     color(sizeColor.width, sizeColor.height, 4)
 {
   // Initialize member variables
-  status.resize(COUNT, UNSUBCRIBED);
+  status.resize(COUNT, false);
 
   // Declare ROS parameters
   this->node.declare_parameter<std::string>("base_name", K2_DEFAULT_NS);
   this->node.declare_parameter<std::string>("sensor", "");
   this->node.declare_parameter<double>("fps_limit", -1.0);
   this->node.declare_parameter<std::string>("calib_path", K2_CALIB_PATH);
-  this->node.declare_parameter<bool>("use_png", false);
+  if(node.get_node_parameters_interface()->get_parameter_overrides().count("use_png"))
+    RCLCPP_WARN(node.get_logger(), "use_png is retired. IR uses PNG and depth uses compressedDepth.");
   this->node.declare_parameter<int>("jpeg_quality", 90);
   this->node.declare_parameter<int>("png_level", 1);
   this->node.declare_parameter<std::string>("depth_method", "cpu");
@@ -247,7 +251,8 @@ void Kinect2Bridge::cleanup()
   depthRegLowRes.reset();
   depthRegHighRes.reset();
   imagePubs.clear();
-  compressedPubs.clear();
+  infoHDDepthPub.reset();
+  infoQHDDepthPub.reset();
   infoHDPub.reset();
   infoQHDPub.reset();
   infoIRPub.reset();
@@ -256,7 +261,7 @@ void Kinect2Bridge::cleanup()
 bool Kinect2Bridge::initialize()
 {
   double fps_limit, maxDepth, minDepth;
-  bool use_png, bilateral_filter, edge_aware_filter;
+  bool bilateral_filter, edge_aware_filter;
   int32_t jpeg_quality, png_level, queueSize, reg_dev, depth_dev, worker_threads;
   std::string depth_method, reg_method, calib_path, sensor, base_name;
 
@@ -280,7 +285,6 @@ bool Kinect2Bridge::initialize()
   node.get_parameter_or("sensor", sensor, std::string(""));
   node.get_parameter_or("fps_limit", fps_limit, -1.0);
   node.get_parameter_or("calib_path", calib_path, std::string(K2_CALIB_PATH));
-  node.get_parameter_or("use_png", use_png, false);
   node.get_parameter_or("jpeg_quality", jpeg_quality, 90);
   node.get_parameter_or("png_level", png_level, 1);
   node.get_parameter_or("depth_method", depth_method, depthDefault);
@@ -304,7 +308,6 @@ bool Kinect2Bridge::initialize()
            << "           sensor: " FG_CYAN << (sensor.empty() ? "default" : sensor) << NO_COLOR << std::endl
            << "        fps_limit: " FG_CYAN << fps_limit << NO_COLOR << std::endl
            << "       calib_path: " FG_CYAN << calib_path << NO_COLOR << std::endl
-           << "          use_png: " FG_CYAN << (use_png ? "true" : "false") << NO_COLOR << std::endl
            << "     jpeg_quality: " FG_CYAN << jpeg_quality << NO_COLOR << std::endl
            << "        png_level: " FG_CYAN << png_level << NO_COLOR << std::endl
            << "     depth_method: " FG_CYAN << depth_method << NO_COLOR << std::endl
@@ -327,7 +330,8 @@ bool Kinect2Bridge::initialize()
     calib_path += '/';
   }
 
-  initCompression(jpeg_quality, png_level, use_png);
+  if(queueSize < 1 || jpeg_quality < 1 || jpeg_quality > 100 || png_level < 0 || png_level > 9)
+    throw std::invalid_argument("Expected queue_size > 0, jpeg_quality 1..100 and png_level 0..9");
 
   device = openDevice(sensor, depth_method, depth_dev);
   if(!device || !initDevice(sensor))
@@ -478,33 +482,62 @@ void Kinect2Bridge::initConfig(const bool bilateral_filter, const bool edge_awar
   device->setConfiguration(config);
 }
 
-void Kinect2Bridge::initCompression(const int32_t jpegQuality, const int32_t pngLevel, const bool use_png)
+// image_transport and its codecs scope parameters to the resolved image topic.
+std::string Kinect2Bridge::configureTransport(const std::string &topic, Image type)
 {
-  compressionParams.clear();
-  compressionParams.reserve(6);
+  const auto resolved = node.get_node_topics_interface()->resolve_topic_name(topic);
+  const size_t nsLength = std::string(node.get_namespace()).size();
+  const size_t codecOffset = nsLength == 1 ? nsLength : nsLength + 1;
+  if(resolved.size() <= codecOffset)
+    throw std::invalid_argument("Image topic is too short for namespaced image_transport parameters: " + resolved);
+  auto allowlistPrefix = resolved.substr(nsLength);
+  if(!allowlistPrefix.empty() && allowlistPrefix.front() == '/')
+    allowlistPrefix.erase(0, 1);
+  std::replace(allowlistPrefix.begin(), allowlistPrefix.end(), '/', '.');
+  // The Lyrical codecs skip the namespace and one slash in a non-root namespace.
+  auto codecPrefix = resolved.substr(codecOffset);
+  std::replace(codecPrefix.begin(), codecPrefix.end(), '/', '.');
 
-  // JPEG quality
-  compressionParams.push_back(cv::IMWRITE_JPEG_QUALITY);
-  compressionParams.push_back(jpegQuality);
+  const bool depth = type >= DEPTH_SD && type <= DEPTH_QHD;
+  const bool ir = type == IR_SD || type == IR_SD_RECT;
+  const std::string transport = depth ? "compressedDepth" : "compressed";
+  const std::vector<std::string> supported{"image_transport/raw", "image_transport/" + transport};
+  rcl_interfaces::msg::ParameterDescriptor startup;
+  startup.read_only = true;
+  const auto enabled = node.declare_parameter(allowlistPrefix + ".enable_pub_plugins", supported, startup);
+  if(enabled.empty() || std::any_of(enabled.begin(), enabled.end(), [&](const auto &plugin) {
+       return std::find(supported.begin(), supported.end(), plugin) == supported.end();
+     }))
+    throw std::invalid_argument("Unsupported image_transport publisher selection for " + topic);
 
-  // PNG compression level
-  compressionParams.push_back(cv::IMWRITE_PNG_COMPRESSION);
-  compressionParams.push_back(pngLevel);
+  if(std::find(enabled.begin(), enabled.end(), supported.back()) == enabled.end())
+    return {}; // Only raw was enabled.
 
-  // PNG strategy
-  compressionParams.push_back(cv::IMWRITE_PNG_STRATEGY);
-  compressionParams.push_back(cv::IMWRITE_PNG_STRATEGY_RLE);
-
-  if(use_png)
+  const std::string codec = codecPrefix + "." + transport + ".";
+  if(ir && node.declare_parameter<std::string>(codec + "format", "png", startup) != "png")
+    throw std::invalid_argument("Infrared intensity requires lossless PNG on " + topic);
+  if(depth)
   {
-    compression16BitExt = ".png";
-    compression16BitString = std::string(sensor_msgs::image_encodings::TYPE_16UC1) + "; png compressed";
+    // compressedDepth filters even integer images at depth_max (metres).
+    // Keep every possible input millimetre, including zero (invalid depth).
+    constexpr double maxMetres = std::numeric_limits<uint16_t>::max() / 1000.0;
+    if(node.declare_parameter(codec + "depth_max", maxMetres, startup) != maxMetres)
+      throw std::invalid_argument("Lossless 16UC1 depth requires depth_max=65.535 on " + topic);
   }
-  else
-  {
-    compression16BitExt = ".tif";
-    compression16BitString = std::string(sensor_msgs::image_encodings::TYPE_16UC1) + "; tiff compressed";
-  }
+
+  // Keep the bridge-wide startup settings as defaults for plugin parameters.
+  // Per-topic overrides and subsequent plugin quality updates remain available.
+  auto declareLevel = [&](const std::string &name, int64_t low, int64_t high) {
+    rcl_interfaces::msg::ParameterDescriptor descriptor;
+    descriptor.integer_range.emplace_back().set__from_value(low).set__to_value(high).set__step(1);
+    node.declare_parameter(codec + name, node.get_parameter(name).as_int(), descriptor);
+  };
+  declareLevel("png_level", 0, 9);
+  if(!depth && !ir)
+    declareLevel("jpeg_quality", 1, 100);
+
+  // The plugin itself declares this parameter in the scope it actually reads.
+  return codec + (depth ? "depth_quantization" : "jpeg_compress_bayer");
 }
 
 void Kinect2Bridge::initTopics(const int32_t queueSize, const std::string &base_name)
@@ -530,21 +563,29 @@ void Kinect2Bridge::initTopics(const int32_t queueSize, const std::string &base_
   topics[MONO_QHD] = K2_TOPIC_QHD K2_TOPIC_IMAGE_MONO;
   topics[MONO_QHD_RECT] = K2_TOPIC_QHD K2_TOPIC_IMAGE_MONO K2_TOPIC_IMAGE_RECT;
 
+  const image_transport::RequiredInterfaces interfaces{node};
+  const auto qos = rclcpp::QoS(queueSize).reliable().durability_volatile();
+  const rclcpp::PublisherOptions options{};
   imagePubs.reserve(COUNT);
-  compressedPubs.reserve(COUNT);
-
-  using ImgMsg = sensor_msgs::msg::Image;
-  using CompressedImageMsg = sensor_msgs::msg::CompressedImage;
-  using CameraInfoMsg = sensor_msgs::msg::CameraInfo;
-
   for(size_t i = 0; i < COUNT; ++i)
   {
-    imagePubs.emplace_back(node.create_publisher<ImgMsg>(base_name + topics[i], queueSize));
-    compressedPubs.emplace_back(node.create_publisher<CompressedImageMsg>(base_name + topics[i] + K2_TOPIC_COMPRESSED, queueSize));
+    const auto topic = base_name + topics[i];
+    const auto codecParameter = configureTransport(topic, static_cast<Image>(i));
+    imagePubs.emplace_back(image_transport::create_publisher(interfaces, topic, qos, options));
+    if(!codecParameter.empty() && !node.has_parameter(codecParameter))
+      throw std::runtime_error("Image transport failed to declare " + codecParameter +
+          ". Check that the enabled codec is installed and includes image_transport_plugins fd3ce11 "
+          "(namespaced codec parameters).");
   }
-  infoHDPub = node.create_publisher<CameraInfoMsg>(base_name + K2_TOPIC_HD + K2_TOPIC_INFO, queueSize);
-  infoQHDPub = node.create_publisher<CameraInfoMsg>(base_name + K2_TOPIC_QHD + K2_TOPIC_INFO, queueSize);
-  infoIRPub = node.create_publisher<CameraInfoMsg>(base_name + K2_TOPIC_SD + K2_TOPIC_INFO, queueSize);
+
+  // Each acquisition has one metadata publisher per output geometry. RGB
+  // and registered depth share optical coordinates but acquire independently.
+  using Info = sensor_msgs::msg::CameraInfo;
+  infoHDPub = node.create_publisher<Info>(base_name + K2_TOPIC_HD + K2_TOPIC_INFO, qos, options);
+  infoQHDPub = node.create_publisher<Info>(base_name + K2_TOPIC_QHD + K2_TOPIC_INFO, qos, options);
+  infoIRPub = node.create_publisher<Info>(base_name + K2_TOPIC_SD + K2_TOPIC_INFO, qos, options);
+  infoHDDepthPub = node.create_publisher<Info>(base_name + K2_TOPIC_HD + "/depth_camera_info", qos, options);
+  infoQHDDepthPub = node.create_publisher<Info>(base_name + K2_TOPIC_QHD + "/depth_camera_info", qos, options);
 }
 
 void Kinect2Bridge::startTimers()
@@ -826,9 +867,9 @@ void Kinect2Bridge::createCameraInfo(const cv::Size &size, const cv::Mat &camera
   }
 
   cameraInfo.distortion_model = "plumb_bob";
-  cameraInfo.d.resize(distortion.cols);
+  cameraInfo.d.resize(distortion.total());
   const double *itD = distortion.ptr<double>(0, 0);
-  for(size_t i = 0; i < (size_t)distortion.cols; ++i, ++itD)
+  for(size_t i = 0; i < cameraInfo.d.size(); ++i, ++itD)
   {
     cameraInfo.d[i] = *itD;
   }
@@ -867,39 +908,22 @@ void Kinect2Bridge::callbackStatus()
 
 void Kinect2Bridge::updateStatus(bool &isSubscribedColor, bool &isSubscribedDepth)
 {
-  isSubscribedDepth = false;
-  isSubscribedColor = false;
-
+  isSubscribedColor = infoHDPub->get_subscription_count() || infoQHDPub->get_subscription_count();
+  isSubscribedDepth = infoIRPub->get_subscription_count() || infoHDDepthPub->get_subscription_count() ||
+                      infoQHDDepthPub->get_subscription_count();
   for(size_t i = 0; i < COUNT; ++i)
   {
-    Status s = UNSUBCRIBED;
-    if(imagePubs[i]->get_subscription_count() > 0)
+    const bool requested = imagePubs[i].getNumSubscribers() != 0;
+    if(i == COLOR_SD_RECT && requested && !status[i])
     {
-      s = RAW;
+      std::lock_guard lock(lockRegSD);
+      color.format = Frame::Invalid; // Wait for current RGB after a subscriber reconnects.
     }
-    if(compressedPubs[i]->get_subscription_count() > 0)
-    {
-      s = s == RAW ? BOTH : COMPRESSED;
-    }
-
-    if(i <= COLOR_SD_RECT && s != UNSUBCRIBED)
-    {
+    status[i] = requested;
+    if(requested && i <= COLOR_SD_RECT)
       isSubscribedDepth = true;
-    }
-    if(i >= COLOR_SD_RECT && s != UNSUBCRIBED)
-    {
+    if(requested && i >= COLOR_SD_RECT)
       isSubscribedColor = true;
-    }
-
-    status[i] = s;
-  }
-  if(infoHDPub->get_subscription_count() > 0 || infoQHDPub->get_subscription_count() > 0)
-  {
-    isSubscribedColor = true;
-  }
-  if(infoIRPub->get_subscription_count() > 0)
-  {
-    isSubscribedDepth = true;
   }
 }
 
@@ -949,7 +973,7 @@ bool Kinect2Bridge::receive(Stream &stream)
   if(!acquisition)
     return false;
 
-  std::vector<Status> requested;
+  std::vector<bool> requested;
   {
     std::lock_guard lock(stateMutex);
     // Only this reader can clear readiness. Some SDK builds ignore timed
@@ -967,7 +991,9 @@ bool Kinect2Bridge::receive(Stream &stream)
   {
     AcquiredFrames acquired{*stream.listener, {}};
     acquired.listener.waitForNewFrame(acquired.frames);
-    header = isColor ? createHeader(lastColor, lastDepth) : createHeader(lastDepth, lastColor);
+    // Host ROS time when the SDK frame set is acquired. Derivatives inherit
+    // this stamp; independent RGB and depth acquisitions are never paired here.
+    header.stamp = node.now();
     if(isColor)
       copyColor(acquired.frames, images, requested);
     else
@@ -985,7 +1011,7 @@ bool Kinect2Bridge::receive(Stream &stream)
   return true;
 }
 
-void Kinect2Bridge::copyIrDepth(const libfreenect2::FrameMap &frames, cv::Mat &depth, std::vector<cv::Mat> &images, const std::vector<Status> &status)
+void Kinect2Bridge::copyIrDepth(const libfreenect2::FrameMap &frames, cv::Mat &depth, std::vector<cv::Mat> &images, const std::vector<bool> &status)
 {
   const auto &irFrame = checkedFrame(frames, Frame::Ir, sizeIr);
   const auto &depthFrame = checkedFrame(frames, Frame::Depth, sizeIr);
@@ -995,7 +1021,7 @@ void Kinect2Bridge::copyIrDepth(const libfreenect2::FrameMap &frames, cv::Mat &d
     cv::Mat(sizeIr, CV_32FC1, irFrame.data).convertTo(images[IR_SD], CV_16U);
 }
 
-void Kinect2Bridge::copyColor(const libfreenect2::FrameMap &frames, std::vector<cv::Mat> &images, const std::vector<Status> &status)
+void Kinect2Bridge::copyColor(const libfreenect2::FrameMap &frames, std::vector<cv::Mat> &images, const std::vector<bool> &status)
 {
   const auto &frame = checkedFrame(frames, Frame::Color, sizeColor);
   if(status[COLOR_SD_RECT])
@@ -1013,27 +1039,6 @@ void Kinect2Bridge::copyColor(const libfreenect2::FrameMap &frames, std::vector<
   }
 }
 
-std_msgs::msg::Header Kinect2Bridge::createHeader(std::chrono::steady_clock::time_point &last, std::chrono::steady_clock::time_point &other)
-{
-  auto timestamp = std::chrono::steady_clock::now();
-  {
-    std::lock_guard lock(lockSync);
-    if(other == std::chrono::steady_clock::time_point{})
-    {
-      last = timestamp;
-    }
-    else
-    {
-      timestamp = other;
-      other = std::chrono::steady_clock::time_point{};
-    }
-  }
-
-  std_msgs::msg::Header header;
-  header.stamp = kinect2_bridge::TimeUtils::ToRosTimeMsg(timestamp);
-  return header;
-}
-
 Frame::Format Kinect2Bridge::registerColor(const cv::Mat &depth, Frame &registered)
 {
   std::lock_guard lock(lockRegSD);
@@ -1048,7 +1053,7 @@ Frame::Format Kinect2Bridge::registerColor(const cv::Mat &depth, Frame &register
   return color.format;
 }
 
-void Kinect2Bridge::processIrDepth(const cv::Mat &depth, std::vector<cv::Mat> &images, std::vector<Status> &status)
+void Kinect2Bridge::processIrDepth(const cv::Mat &depth, std::vector<cv::Mat> &images, std::vector<bool> &status)
 {
   // COLOR registered to depth
   if(status[COLOR_SD_RECT])
@@ -1056,7 +1061,7 @@ void Kinect2Bridge::processIrDepth(const cv::Mat &depth, std::vector<cv::Mat> &i
     Frame registered(sizeIr.width, sizeIr.height, 4);
     const auto format = registerColor(depth, registered);
     if(format == Frame::Invalid)
-      status[COLOR_SD_RECT] = UNSUBCRIBED;
+      status[COLOR_SD_RECT] = false;
     else
     {
       cv::Mat tmp;
@@ -1104,7 +1109,7 @@ void Kinect2Bridge::processIrDepth(const cv::Mat &depth, std::vector<cv::Mat> &i
   }
 }
 
-void Kinect2Bridge::processColor(std::vector<cv::Mat> &images, const std::vector<Status> &status)
+void Kinect2Bridge::processColor(std::vector<cv::Mat> &images, const std::vector<bool> &status)
 {
   // COLOR
   if(status[COLOR_HD_RECT] || status[MONO_HD_RECT])
@@ -1139,65 +1144,21 @@ void Kinect2Bridge::processColor(std::vector<cv::Mat> &images, const std::vector
   }
 }
 
-void Kinect2Bridge::publishImages(const std::vector<cv::Mat> &images, const std_msgs::msg::Header &header, const std::vector<Status> &status, const size_t frame, Stream &stream, const size_t begin, const size_t end)
+void Kinect2Bridge::publishImages(const std::vector<cv::Mat> &images, const std_msgs::msg::Header &header, const std::vector<bool> &status, const size_t frame, Stream &stream, const size_t begin, const size_t end)
 {
-  std::vector<std::unique_ptr<sensor_msgs::msg::Image>> imageMsgs(COUNT);
-  std::vector<std::unique_ptr<sensor_msgs::msg::CompressedImage>> compressedMsgs(COUNT);
-  std::unique_ptr<sensor_msgs::msg::CameraInfo> infoHDMsg,  infoQHDMsg,  infoIRMsg;
-  std_msgs::msg::Header _header = header;
-
-  if(begin < COLOR_HD)
-  {
-    _header.frame_id = baseNameTF + K2_TF_IR_OPT_FRAME;
-
-    infoIRMsg = std::make_unique<sensor_msgs::msg::CameraInfo>();
-    *infoIRMsg = infoIR;
-    infoIRMsg->header = _header;
-  }
-  else
-  {
-    _header.frame_id = baseNameTF + K2_TF_RGB_OPT_FRAME;
-
-    infoHDMsg = std::make_unique<sensor_msgs::msg::CameraInfo>();
-    *infoHDMsg = infoHD;
-    infoHDMsg->header = _header;
-
-    infoQHDMsg = std::make_unique<sensor_msgs::msg::CameraInfo>();
-    *infoQHDMsg = infoQHD;
-    infoQHDMsg->header = _header;
-
-  }
+  std::vector<sensor_msgs::msg::Image::UniquePtr> imageMsgs(COUNT);
+  auto irHeader = header;
+  irHeader.frame_id = baseNameTF + K2_TF_IR_OPT_FRAME;
+  auto rgbHeader = header;
+  rgbHeader.frame_id = baseNameTF + K2_TF_RGB_OPT_FRAME;
 
   for(size_t i = begin; i < end; ++i)
   {
-    if(i < DEPTH_HD || i == COLOR_SD_RECT)
-    {
-      _header.frame_id = baseNameTF + K2_TF_IR_OPT_FRAME;
-    }
-    else
-    {
-      _header.frame_id = baseNameTF + K2_TF_RGB_OPT_FRAME;
-    }
-
-    switch(status[i])
-    {
-    case UNSUBCRIBED:
-      break;
-    case RAW:
-      imageMsgs[i] = std::make_unique<sensor_msgs::msg::Image>();
-      createImage(images[i], _header, Image(i), *imageMsgs[i]);
-      break;
-    case COMPRESSED:
-      compressedMsgs[i] = std::make_unique<sensor_msgs::msg::CompressedImage>();
-      createCompressed(images[i], _header, Image(i), *compressedMsgs[i]);
-      break;
-    case BOTH:
-      imageMsgs[i] = std::make_unique<sensor_msgs::msg::Image>();
-      compressedMsgs[i] = std::make_unique<sensor_msgs::msg::CompressedImage>();
-      createImage(images[i], _header, Image(i), *imageMsgs[i]);
-      createCompressed(images[i], _header, Image(i), *compressedMsgs[i]);
-      break;
-    }
+    if(!status[i])
+      continue;
+    const auto &opticalHeader = i < DEPTH_HD || i == COLOR_SD_RECT ? irHeader : rgbHeader;
+    imageMsgs[i] = std::make_unique<sensor_msgs::msg::Image>();
+    createImage(images[i], opticalHeader, static_cast<Image>(i), *imageMsgs[i]);
   }
 
   {
@@ -1210,40 +1171,30 @@ void Kinect2Bridge::publishImages(const std::vector<cv::Mat> &images, const std_
   // Its successor stays asleep until the entire batch succeeds or we stop.
   for(size_t i = begin; i < end; ++i)
   {
-    switch(status[i])
-    {
-    case UNSUBCRIBED:
-      break;
-    case RAW:
-      imagePubs[i]->publish(std::move(imageMsgs[i]));
-      break;
-    case COMPRESSED:
-      compressedPubs[i]->publish(std::move(compressedMsgs[i]));
-      break;
-    case BOTH:
-      imagePubs[i]->publish(std::move(imageMsgs[i]));
-      compressedPubs[i]->publish(std::move(compressedMsgs[i]));
-      break;
-    }
+    if(imageMsgs[i])
+      imagePubs[i].publish(std::move(imageMsgs[i]));
   }
 
+  auto publishInfo = [](const auto &publisher, const auto &calibration, const auto &opticalHeader,
+                        bool rectifiedOnly = false) {
+    if(!publisher->get_subscription_count())
+      return;
+    auto info = std::make_unique<sensor_msgs::msg::CameraInfo>(calibration);
+    info->header = opticalHeader;
+    if(rectifiedOnly)
+      std::fill(info->d.begin(), info->d.end(), 0.0);
+    publisher->publish(std::move(info));
+  };
   if(begin < COLOR_HD)
   {
-    if(infoIRPub->get_subscription_count() > 0)
-    {
-      infoIRPub->publish(std::move(infoIRMsg));
-    }
+    publishInfo(infoIRPub, infoIR, irHeader);
+    publishInfo(infoHDDepthPub, infoHD, rgbHeader, true);
+    publishInfo(infoQHDDepthPub, infoQHD, rgbHeader, true);
   }
   else
   {
-    if(infoHDPub->get_subscription_count() > 0)
-    {
-      infoHDPub->publish(std::move(infoHDMsg));
-    }
-    if(infoQHDPub->get_subscription_count() > 0)
-    {
-      infoQHDPub->publish(std::move(infoQHDMsg));
-    }
+    publishInfo(infoHDPub, infoHD, rgbHeader);
+    publishInfo(infoQHDPub, infoQHD, rgbHeader);
   }
 
   {
@@ -1255,82 +1206,37 @@ void Kinect2Bridge::publishImages(const std::vector<cv::Mat> &images, const std_
 
 void Kinect2Bridge::createImage(const cv::Mat &image, const std_msgs::msg::Header &header, const Image type, sensor_msgs::msg::Image &msgImage) const
 {
-  size_t step, size;
-  step = image.cols * image.elemSize();
-  size = image.rows * step;
-
+  std::string encoding;
   switch(type)
   {
   case IR_SD:
   case IR_SD_RECT:
+    encoding = sensor_msgs::image_encodings::MONO16;
+    break;
   case DEPTH_SD:
   case DEPTH_SD_RECT:
   case DEPTH_HD:
   case DEPTH_QHD:
-    msgImage.encoding = sensor_msgs::image_encodings::TYPE_16UC1;
+    encoding = sensor_msgs::image_encodings::TYPE_16UC1;
     break;
   case COLOR_SD_RECT:
   case COLOR_HD:
   case COLOR_HD_RECT:
   case COLOR_QHD:
   case COLOR_QHD_RECT:
-    msgImage.encoding = sensor_msgs::image_encodings::BGR8;
+    encoding = sensor_msgs::image_encodings::BGR8;
     break;
   case MONO_HD:
   case MONO_HD_RECT:
   case MONO_QHD:
   case MONO_QHD_RECT:
-    msgImage.encoding = sensor_msgs::image_encodings::TYPE_8UC1;
+    encoding = sensor_msgs::image_encodings::MONO8;
     break;
   case COUNT:
-    return;
+    throw std::invalid_argument("Invalid Kinect image type");
   }
 
-  msgImage.header = header;
-  msgImage.height = image.rows;
-  msgImage.width = image.cols;
-  msgImage.is_bigendian = false;
-  msgImage.step = step;
-  msgImage.data.resize(size);
-  memcpy(msgImage.data.data(), image.data, size);
-}
-
-void Kinect2Bridge::createCompressed(const cv::Mat &image, const std_msgs::msg::Header &header, const Image type, sensor_msgs::msg::CompressedImage &msgImage) const
-{
-  msgImage.header = header;
-  bool encoded = false;
-
-  switch(type)
-  {
-  case IR_SD:
-  case IR_SD_RECT:
-  case DEPTH_SD:
-  case DEPTH_SD_RECT:
-  case DEPTH_HD:
-  case DEPTH_QHD:
-    msgImage.format = compression16BitString;
-    encoded = cv::imencode(compression16BitExt, image, msgImage.data, compressionParams);
-    break;
-  case COLOR_SD_RECT:
-  case COLOR_HD:
-  case COLOR_HD_RECT:
-  case COLOR_QHD:
-  case COLOR_QHD_RECT:
-    msgImage.format = std::string(sensor_msgs::image_encodings::BGR8) + "; jpeg compressed bgr8";
-    encoded = cv::imencode(".jpg", image, msgImage.data, compressionParams);
-    break;
-  case MONO_HD:
-  case MONO_HD_RECT:
-  case MONO_QHD:
-  case MONO_QHD_RECT:
-    msgImage.format = std::string(sensor_msgs::image_encodings::TYPE_8UC1) + "; jpeg compressed ";
-    encoded = cv::imencode(".jpg", image, msgImage.data, compressionParams);
-    break;
-  case COUNT:
-    return;
-  }
-  if(!encoded)
-    throw std::runtime_error("Could not encode Kinect image");
+  cv_bridge::CvImage(header, encoding, image).toImageMsg(msgImage);
 }
 
 void Kinect2Bridge::publishStaticTF()

@@ -64,9 +64,8 @@ void help(const std::string &path)
   helpOption("sensor",            "double", "-1.0",         "serial of the sensor to use");
   helpOption("fps_limit",         "double", "-1.0",         "limit the frames per second");
   helpOption("calib_path",        "string", K2_CALIB_PATH,  "path to the calibration files");
-  helpOption("use_png",           "bool",   "false",        "Use PNG compression instead of TIFF");
-  helpOption("jpeg_quality",      "int",    "90",           "JPEG quality level from 0 to 100");
-  helpOption("png_level",         "int",    "1",            "PNG compression level from 0 to 9");
+  helpOption("jpeg_quality",      "int",    "90",           "Default compressed JPEG quality from 1 to 100");
+  helpOption("png_level",         "int",    "1",            "Default transport PNG compression level from 0 to 9");
   helpOption("depth_method",      "string", depthDefault,   "Use specific depth processing: " + depthMethods);
   helpOption("depth_device",      "int",    "-1",           "openCL device to use for depth processing");
   helpOption("reg_method",        "string", regDefault,     "Use specific depth registration: " + regMethods);

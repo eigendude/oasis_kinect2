@@ -23,7 +23,11 @@ class Kinect2BridgeComponent : public rclcpp::Node
 {
 public:
   explicit Kinect2BridgeComponent(const rclcpp::NodeOptions& options)
-    : rclcpp::Node(ROS_COMPONENT_NAME, options), kinect2Bridge(*this)
+    // Keep overrides for explicit, typed declarations by the bridge and its
+    // transport plugins, including their numeric ranges and read-only codecs.
+    : rclcpp::Node(ROS_COMPONENT_NAME,
+                   rclcpp::NodeOptions(options).automatically_declare_parameters_from_overrides(false)),
+      kinect2Bridge(*this)
   {
     if (!kinect2Bridge.start())
       throw std::runtime_error("Failed to start kinect2_bridge");

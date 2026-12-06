@@ -1,0 +1,13 @@
+%YAML:1.0
+# Synthetic RGB camera. At the horizontal centerline, rectified x=160
+# samples x=32 of the distorted 1920-pixel image.
+cameraMatrix: !!opencv-matrix
+   rows: 3
+   cols: 3
+   dt: d
+   data: [1000., 0., 960., 0., 1000., 540., 0., 0., 1.]
+distortionCoefficients: !!opencv-matrix
+   rows: 1
+   cols: 5
+   dt: d
+   data: [0.25, 0., 0., 0., 0.]

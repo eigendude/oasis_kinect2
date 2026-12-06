@@ -21,7 +21,6 @@
 #include <opencv2/opencv.hpp>
 #include <rclcpp/node.hpp>
 #include <rclcpp/qos.hpp>
-#include <rmw/qos_profiles.h>
 #include <sensor_msgs/image_encodings.hpp>
 #include <std_msgs/msg/header.hpp>
 
@@ -43,18 +42,13 @@ bool Kinect2Downscaler::start()
 
   node.get_parameter_or("base_name", base_name, std::string(K2_DEFAULT_NS));
 
-#if __has_include(<image_transport/node_interfaces.hpp>)
   const image_transport::RequiredInterfaces transport_node{node};
-  const rclcpp::QoS qos(rclcpp::QoSInitialization::from_rmw(rmw_qos_profile_default));
-#else
-  auto* transport_node = &node;
-  const auto& qos = rmw_qos_profile_default;
-#endif
+  const auto qos = rclcpp::QoS(10).reliable().durability_volatile();
   publisher = image_transport::create_publisher(
-      transport_node, base_name + K2_TOPIC_SD + K2_TOPIC_IMAGE_COLOR, qos);
+      transport_node, base_name + K2_TOPIC_SD + K2_TOPIC_IMAGE_COLOR, qos, rclcpp::PublisherOptions{});
   subscriber = image_transport::create_subscription(
       transport_node, base_name + K2_TOPIC_QHD + K2_TOPIC_IMAGE_COLOR,
-      [this](const auto& msg) { OnImage(msg); }, "raw", qos);
+      [this](const auto& msg) { OnImage(msg); }, "raw", qos, rclcpp::SubscriptionOptions{});
 
   return true;
 }

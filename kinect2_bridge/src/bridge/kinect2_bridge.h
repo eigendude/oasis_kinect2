@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include <image_transport/publisher.hpp>
 #include <libfreenect2/frame_listener_impl.h>
 #include <libfreenect2/libfreenect2.hpp>
 #include <libfreenect2/packet_pipeline.h>
@@ -18,7 +19,6 @@
 #include <rclcpp/publisher.hpp>
 #include <rclcpp/timer.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
-#include <sensor_msgs/msg/compressed_image.hpp>
 #include <sensor_msgs/msg/image.hpp>
 
 #include <atomic>
@@ -76,14 +76,6 @@ private:
     COUNT
   };
 
-  enum Status
-  {
-    UNSUBCRIBED = 0,
-    RAW,
-    COMPRESSED,
-    BOTH
-  };
-
   enum class Session { New, Running, Stopped, Failed };
 
   // The executor can retain a dispatched timer after cancellation. It captures
@@ -130,8 +122,8 @@ private:
   bool initRegistration(const std::string &method, const int32_t device, const double maxDepth);
   std::unique_ptr<libfreenect2::PacketPipeline> createPipeline(const std::string &method, const int32_t device);
   void initConfig(const bool bilateral_filter, const bool edge_aware_filter, const double minDepth, const double maxDepth);
-  void initCompression(const int32_t jpegQuality, const int32_t pngLevel, const bool use_png);
   void initTopics(const int32_t queueSize, const std::string &base_name);
+  std::string configureTransport(const std::string &topic, Image type);
   bool initDevice(const std::string &sensor);
   void initCalibration(const std::string &calib_path, const std::string &sensor);
   bool loadCalibrationFile(const std::string &filename, cv::Mat &cameraMatrix, cv::Mat &distortion) const;
@@ -144,15 +136,13 @@ private:
   void main();
   void threadDispatcher(const size_t id);
   bool receive(Stream &stream);
-  void copyIrDepth(const libfreenect2::FrameMap &frames, cv::Mat &depth, std::vector<cv::Mat> &images, const std::vector<Status> &status);
-  void copyColor(const libfreenect2::FrameMap &frames, std::vector<cv::Mat> &images, const std::vector<Status> &status);
-  std_msgs::msg::Header createHeader(std::chrono::steady_clock::time_point &last, std::chrono::steady_clock::time_point &other);
+  void copyIrDepth(const libfreenect2::FrameMap &frames, cv::Mat &depth, std::vector<cv::Mat> &images, const std::vector<bool> &status);
+  void copyColor(const libfreenect2::FrameMap &frames, std::vector<cv::Mat> &images, const std::vector<bool> &status);
   libfreenect2::Frame::Format registerColor(const cv::Mat &depth, libfreenect2::Frame &registered);
-  void processIrDepth(const cv::Mat &depth, std::vector<cv::Mat> &images, std::vector<Status> &status);
-  void processColor(std::vector<cv::Mat> &images, const std::vector<Status> &status);
-  void publishImages(const std::vector<cv::Mat> &images, const std_msgs::msg::Header &header, const std::vector<Status> &status, const size_t frame, Stream &stream, const size_t begin, const size_t end);
+  void processIrDepth(const cv::Mat &depth, std::vector<cv::Mat> &images, std::vector<bool> &status);
+  void processColor(std::vector<cv::Mat> &images, const std::vector<bool> &status);
+  void publishImages(const std::vector<cv::Mat> &images, const std_msgs::msg::Header &header, const std::vector<bool> &status, const size_t frame, Stream &stream, const size_t begin, const size_t end);
   void createImage(const cv::Mat &image, const std_msgs::msg::Header &header, const Image type, sensor_msgs::msg::Image &msgImage) const;
-  void createCompressed(const cv::Mat &image, const std_msgs::msg::Header &header, const Image type, sensor_msgs::msg::CompressedImage &msgImage) const;
   void publishStaticTF();
   static void setThreadName(const std::string &name);
 
@@ -162,8 +152,7 @@ private:
   // Main loop state
   std::chrono::steady_clock::time_point nextFrame{};
 
-  std::vector<int> compressionParams;
-  std::string compression16BitExt, compression16BitString, baseNameTF;
+  std::string baseNameTF;
 
   cv::Size sizeColor;
   cv::Size sizeIr;
@@ -192,7 +181,6 @@ private:
   std::atomic<Session> session{Session::New};
   std::mutex stateMutex;
   std::condition_variable publicationChanged;
-  std::mutex lockSync;
   std::mutex lockRegLowRes;
   std::mutex lockRegHighRes;
   std::mutex lockRegSD;
@@ -209,16 +197,15 @@ private:
   libfreenect2::Freenect2Device::IrCameraParams irParams;
   std::unique_ptr<DepthRegistration> depthRegLowRes, depthRegHighRes;
 
-  std::chrono::steady_clock::time_point lastColor, lastDepth;
   std::chrono::nanoseconds deltaT{}, depthShift{};
 
-  std::vector<std::shared_ptr<rclcpp::Publisher<sensor_msgs::msg::Image>>> imagePubs;
-  std::vector<std::shared_ptr<rclcpp::Publisher<sensor_msgs::msg::CompressedImage>>> compressedPubs;
+  std::vector<image_transport::Publisher> imagePubs;
   std::shared_ptr<rclcpp::Publisher<sensor_msgs::msg::CameraInfo>> infoHDPub;
   std::shared_ptr<rclcpp::Publisher<sensor_msgs::msg::CameraInfo>> infoQHDPub;
   std::shared_ptr<rclcpp::Publisher<sensor_msgs::msg::CameraInfo>> infoIRPub;
+  std::shared_ptr<rclcpp::Publisher<sensor_msgs::msg::CameraInfo>> infoHDDepthPub, infoQHDDepthPub;
   std::shared_ptr<rclcpp::TimerBase> checkTimer;
   std::shared_ptr<rclcpp::TimerBase> mainTimer;
   sensor_msgs::msg::CameraInfo infoHD, infoQHD, infoIR;
-  std::vector<Status> status;
+  std::vector<bool> status;
 };
