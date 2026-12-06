@@ -145,4 +145,12 @@ ament_export_dependencies(OpenCV rclcpp Eigen3)
 ## Declare an ament Package ##
 ##############################
 
+if(BUILD_TESTING AND DEPTH_REG_OPENCL)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_registration_output test/test_registration_output.cpp)
+  if(TARGET test_registration_output)
+    target_link_libraries(test_registration_output kinect2_registration)
+  endif()
+endif()
+
 ament_package()

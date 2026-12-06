@@ -10,6 +10,7 @@
  */
 
 #include <fstream>
+#include <utility>
 
 #include <kinect2_registration/kinect2_console.h>
 
@@ -60,9 +61,6 @@ struct DepthRegistrationOpenCL::OCLData
   cl::Buffer bufferSelDist;
   cl::Buffer bufferMapX;
   cl::Buffer bufferMapY;
-
-  cl::Buffer bufferOutput;
-  unsigned char *dataOutput;
 
 #ifdef ENABLE_PROFILING_CL
   std::vector<double> timings;
@@ -222,7 +220,6 @@ bool DepthRegistrationOpenCL::init(rclcpp::Logger& logger, const int deviceId)
   CHECK_CL_PARAM(logger, data->bufferSelDist = cl::Buffer(data->context, CL_MEM_READ_WRITE, data->sizeSelDist, NULL, &err));
   CHECK_CL_PARAM(logger, data->bufferMapX = cl::Buffer(data->context, CL_MEM_READ_ONLY, data->sizeMap, NULL, &err));
   CHECK_CL_PARAM(logger, data->bufferMapY = cl::Buffer(data->context, CL_MEM_READ_ONLY, data->sizeMap, NULL, &err));
-  CHECK_CL_PARAM(logger, data->bufferOutput = cl::Buffer(data->context, CL_MEM_WRITE_ONLY | CL_MEM_ALLOC_HOST_PTR, data->sizeRegistered, NULL, &err));
 
   CHECK_CL_PARAM(logger, data->kernelSetZero = cl::Kernel(data->program, "setZero", &err));
   CHECK_CL_RETURN(logger, data->kernelSetZero.setArg(0, data->bufferRegistered));
@@ -252,7 +249,6 @@ bool DepthRegistrationOpenCL::init(rclcpp::Logger& logger, const int deviceId)
   CHECK_CL_RETURN(logger, data->queue.enqueueWriteBuffer(data->bufferMapX, CL_TRUE, 0, data->sizeMap, mapX.data));
   CHECK_CL_RETURN(logger, data->queue.enqueueWriteBuffer(data->bufferMapY, CL_TRUE, 0, data->sizeMap, mapY.data));
 
-  CHECK_CL_PARAM(logger, data->dataOutput = (unsigned char *)data->queue.enqueueMapBuffer(data->bufferOutput, CL_TRUE, CL_MAP_READ, 0, data->sizeRegistered, NULL, NULL, &err));
   return true;
 }
 
@@ -262,7 +258,8 @@ bool DepthRegistrationOpenCL::registerDepth(rclcpp::Logger& logger, const cv::Ma
   std::vector<cl::Event> eventZero(2), eventRemap(1), eventProject(1), eventCheckDepth1(1), eventCheckDepth2(1);
   cl::NDRange range(sizeRegistered.height * sizeRegistered.width);
 
-  CHECK_CL_RETURN(logger, data->queue.enqueueWriteBuffer(data->bufferDepth, CL_FALSE, 0, data->sizeDepth, depth.data, NULL, &eventZero[0]));
+  // Only device buffers may remain in flight if a later enqueue fails.
+  CHECK_CL_RETURN(logger, data->queue.enqueueWriteBuffer(data->bufferDepth, CL_TRUE, 0, data->sizeDepth, depth.data, NULL, &eventZero[0]));
   CHECK_CL_RETURN(logger, data->queue.enqueueNDRangeKernel(data->kernelSetZero, cl::NullRange, range, cl::NullRange, NULL, &eventZero[1]));
 
   CHECK_CL_RETURN(logger, data->queue.enqueueNDRangeKernel(data->kernelRemap, cl::NullRange, range, cl::NullRange, &eventZero, &eventRemap[0]));
@@ -273,11 +270,9 @@ bool DepthRegistrationOpenCL::registerDepth(rclcpp::Logger& logger, const cv::Ma
 
   CHECK_CL_RETURN(logger, data->queue.enqueueNDRangeKernel(data->kernelCheckDepth, cl::NullRange, range, cl::NullRange, &eventCheckDepth1, &eventCheckDepth2[0]));
 
-  CHECK_CL_RETURN(logger, data->queue.enqueueReadBuffer(data->bufferRegistered, CL_FALSE, 0, data->sizeRegistered, data->dataOutput, &eventCheckDepth2, &eventRead));
-
-  CHECK_CL_RETURN(logger, eventRead.wait());
-
-  registered = cv::Mat(sizeRegistered, CV_16U, data->dataOutput);
+  cv::Mat output(sizeRegistered, CV_16U);
+  CHECK_CL_RETURN(logger, data->queue.enqueueReadBuffer(data->bufferRegistered, CL_TRUE, 0, data->sizeRegistered, output.data, &eventCheckDepth2, &eventRead));
+  registered = std::move(output);
 
 #ifdef ENABLE_PROFILING_CL
   if(data->count == 0)
