@@ -95,8 +95,22 @@ private:
     Kinect2Bridge *bridge = nullptr;
   };
 
-  struct Stream
+  struct Stream : libfreenect2::FrameListener
   {
+    // The SDK can finish decoding after USB stops. Keep its callback target
+    // alive while releasing queued frames before their pipeline's pools.
+    bool onNewFrame(libfreenect2::Frame::Type type, libfreenect2::Frame *frame) override
+    {
+      std::lock_guard lock(inputMutex);
+      return listener && listener->onNewFrame(type, frame);
+    }
+    void stopInput()
+    {
+      std::lock_guard lock(inputMutex);
+      listener.reset();
+    }
+
+    std::mutex inputMutex;
     std::unique_ptr<libfreenect2::SyncMultiFrameListener> listener;
     std::mutex acquisition;
     size_t received = 0;  // acquisition

@@ -13,6 +13,7 @@ struct DeviceState
   bool color = false, depth = false;
   int starts = 0, stops = 0, closes = 0, destroyed = 0;
   std::function<bool()> onStartStreams;
+  std::function<void()> onDestroy;
 };
 
 // Only the USB device is replaced. The bridge installs real SDK listeners,
@@ -21,7 +22,12 @@ class FakeDevice : public libfreenect2::Freenect2Device
 {
 public:
   explicit FakeDevice(DeviceState &state) : state(state) {}
-  ~FakeDevice() override { ++state.destroyed; }
+  ~FakeDevice() override
+  {
+    ++state.destroyed;
+    if(state.onDestroy)
+      state.onDestroy();
+  }
 
   bool start() override { return state.startOK; }
   bool startStreams(bool color, bool depth) override

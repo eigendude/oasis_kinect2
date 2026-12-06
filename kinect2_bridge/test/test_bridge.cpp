@@ -331,6 +331,28 @@ TEST_F(BridgeTest, TimerFailureReapsWithoutStoppingTheRosContext)
   EXPECT_TRUE(rclcpp::ok());
 }
 
+TEST_F(BridgeTest, QueuedFramesReturnToThePoolBeforeDeviceDestruction)
+{
+  makeBridge();
+  ASSERT_TRUE(bridge->start());
+  int released = 0;
+  auto returnToPool = [&] { EXPECT_EQ(0, hardware.destroyed); ++released; };
+  deliver(*hardware.colorListener, Frame::Color, std::make_unique<TestFrame>(Frame::Color, returnToPool));
+  // The public wait API cannot retrieve a partial IR/depth pair.
+  deliver(*hardware.depthListener, Frame::Ir, std::make_unique<TestFrame>(Frame::Ir, returnToPool));
+  hardware.onDestroy = [&] {
+    EXPECT_EQ(2, released);
+    auto late = std::make_unique<TestFrame>(Frame::Depth, nullptr);
+    const bool accepted = hardware.depthListener->onNewFrame(Frame::Depth, late.get());
+    if(accepted)
+      late.release();
+    EXPECT_FALSE(accepted);
+  };
+  bridge->stop();
+  EXPECT_EQ(2, released);
+  EXPECT_EQ(1, hardware.destroyed);
+}
+
 TEST_F(BridgeTest, RegisteredColorRequiresValidPixelsAndSnapshotsTheirFormat)
 {
   makeBridge();

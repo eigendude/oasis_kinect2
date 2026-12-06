@@ -217,6 +217,10 @@ void Kinect2Bridge::cleanup()
   if(tfPublisher.joinable())
     tfPublisher.join();
 
+  // No bridge reader remains. Discard even an incomplete IR/depth set
+  // before the SDK destroys the allocator those frames return to.
+  colorStream.stopInput();
+  depthStream.stopInput();
   if(device)
   {
     try
@@ -236,11 +240,9 @@ void Kinect2Bridge::cleanup()
     }
     deviceActive = false;
     // The SDK destructor unregisters the device and destroys its pipeline.
-    // In particular, listeners must outlive the pipeline's packet processors.
+    // Its callbacks can still reach the disconnected Stream objects.
     device.reset();
   }
-  colorStream.listener.reset();
-  depthStream.listener.reset();
   registration.reset();
   depthRegLowRes.reset();
   depthRegHighRes.reset();
@@ -619,8 +621,8 @@ bool Kinect2Bridge::initDevice(const std::string &sensor)
 {
   colorStream.listener = std::make_unique<libfreenect2::SyncMultiFrameListener>(Frame::Color);
   depthStream.listener = std::make_unique<libfreenect2::SyncMultiFrameListener>(Frame::Ir | Frame::Depth);
-  device->setColorFrameListener(colorStream.listener.get());
-  device->setIrAndDepthFrameListener(depthStream.listener.get());
+  device->setColorFrameListener(&colorStream);
+  device->setIrAndDepthFrameListener(&depthStream);
 
   OUT_INFO(node.get_logger(), "starting kinect2");
   if(!device->start())
