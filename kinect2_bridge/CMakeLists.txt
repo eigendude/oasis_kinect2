@@ -120,6 +120,15 @@ set(KINECT2_DOWNSCALER_AMENT_DEPENDS
 
 if(OpenCL_FOUND)
   add_definitions(-DDEPTH_REG_OPENCL)
+  find_path(OpenCL_HPP_INCLUDE_DIR CL/opencl.hpp)
+  if(OpenCL_HPP_INCLUDE_DIR)
+    add_compile_definitions(KINECT_IMAGE_OPENCL CL_HPP_TARGET_OPENCL_VERSION=120 CL_HPP_MINIMUM_OPENCL_VERSION=120)
+    include_directories(${OpenCL_HPP_INCLUDE_DIR})
+    list(APPEND KINECT2_BRIDGE_SOURCES
+      src/bridge/image_transforms_opencl.cpp
+      src/bridge/color_registration_opencl.cpp)
+    list(APPEND KINECT2_BRIDGE_LIBRARIES OpenCL::OpenCL)
+  endif()
 endif()
 if(TARGET Eigen3::Eigen)
   add_definitions(-DDEPTH_REG_CPU)
@@ -254,6 +263,13 @@ if(BUILD_TESTING)
   ament_add_gtest(test_bridge test/test_bridge.cpp TIMEOUT 90)
   if(TARGET test_bridge)
     target_link_libraries(test_bridge kinect2_bridge_component)
+  endif()
+
+  if(OpenCL_FOUND AND OpenCL_HPP_INCLUDE_DIR)
+    ament_add_gtest(test_gpu_images test/test_gpu_images.cpp test/test_color_registration.cpp TIMEOUT 90)
+    if(TARGET test_gpu_images)
+      target_link_libraries(test_gpu_images kinect2_bridge_component)
+    endif()
   endif()
 
   ament_add_gtest(test_component test/test_component.cpp)

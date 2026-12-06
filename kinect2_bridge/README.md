@@ -102,6 +102,29 @@ can own the USB device. Run the CLI when the sensor is free.
 ros2 run kinect2_bridge kinect2_bridge --ros-args -r __ns:=/oasis -p base_name:=kinect2
 ```
 
+### GPU image processing
+
+The bridge runs its image kernels on the selected OpenCL decoder device.
+When only registration selects OpenCL, it uses the registration device
+index. The startup log identifies the GPU.
+RGB and monochrome views share a sampling pass for each requested geometry.
+The kernels mirror and pack color, resize QHD, rectify using the active
+calibration maps, convert IR and depth to 16-bit samples, and register the
+latest color into depth geometry using the factory projection and occlusion
+filter. Metadata-only demand skips image uploads and kernel launches.
+
+The decoder returns host frames. The bridge uploads the requested SDK input
+once per acquisition and reads requested outputs into frame-owned host memory
+for ROS publication. HD/QHD depth registration uses a separate backend, so
+its input makes one intermediate readback of mirrored millimetres. The RGB
+and IR/depth streams each keep an in-order command queue. The first
+completed RGB, scalar and SD registered-color readbacks are logged.
+
+A CPU configuration runs the existing OpenCV and SDK transforms. If the
+image GPU context or its kernels cannot initialize, the startup log gives
+the reason for choosing CPU. An error on an active GPU worker follows the
+bridge's normal failure cleanup.
+
 ### Sensor settings
 
 Use `sensor` to select a Kinect by serial number. An empty value selects

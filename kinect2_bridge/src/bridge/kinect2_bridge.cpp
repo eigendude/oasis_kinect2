@@ -12,6 +12,10 @@
 #include "kinect2_bridge.h"
 
 #include "kinect2_bridge/kinect2_definitions.h"
+#ifdef KINECT_IMAGE_OPENCL
+#include "color_registration_opencl.h"
+#include "image_transforms_opencl.h"
+#endif
 
 #include <cv_bridge/cv_bridge.hpp>
 #include <image_transport/image_transport.hpp>
@@ -88,6 +92,30 @@ void registerDepth(DepthRegistration &backend, rclcpp::Logger logger, const cv::
                              "x" + std::to_string(size.height));
 }
 }
+
+#ifdef KINECT_IMAGE_OPENCL
+struct Kinect2Bridge::GpuFrame
+{
+  cl::Buffer color, ir, depth;
+  bool rgbx = false;
+};
+
+struct Kinect2Bridge::GpuState
+{
+  GpuState(Kinect2Bridge &bridge, int deviceIndex)
+    : transforms(deviceIndex, bridge.map1Color, bridge.map2Color, bridge.map1LowRes,
+                 bridge.map2LowRes, bridge.map1Ir, bridge.map2Ir),
+      registration(transforms.context(), transforms.device(), *bridge.registration,
+                   bridge.irParams, bridge.colorParams),
+      colorQueue(transforms.makeQueue()), depthQueue(transforms.makeQueue()) {}
+
+  ImageTransformsOpenCL transforms;
+  ColorRegistrationOpenCL registration;
+  cl::CommandQueue colorQueue, depthQueue;
+  cl::Buffer cachedColor; // lockRegSD, paired with color.format
+  std::atomic<bool> loggedColor{false}, loggedScalar{false}, loggedRegisteredColor{false};
+};
+#endif
 
 Kinect2Bridge::Kinect2Bridge(rclcpp::Node& node)
   : node(node), sizeColor(1920, 1080), sizeIr(512, 424), sizeLowRes(sizeColor.width / 2, sizeColor.height / 2),
@@ -247,6 +275,9 @@ void Kinect2Bridge::cleanup()
     // Its callbacks can still reach the disconnected Stream objects.
     device.reset();
   }
+#ifdef KINECT_IMAGE_OPENCL
+  gpu.reset();
+#endif
   registration.reset();
   depthRegLowRes.reset();
   depthRegHighRes.reset();
@@ -347,6 +378,27 @@ bool Kinect2Bridge::initialize()
   {
     return false;
   }
+
+#ifdef KINECT_IMAGE_OPENCL
+  const bool gpuDecoder = depth_method == "opencl" || depth_method == "clkde";
+  if(gpuDecoder || reg_method == "opencl" || reg_method == "default")
+  {
+    try
+    {
+      gpu = std::make_unique<GpuState>(*this, gpuDecoder ? depth_dev : reg_dev);
+      RCLCPP_INFO(node.get_logger(), "Kinect image transforms: OpenCL GPU %s",
+                  gpu->transforms.device().getInfo<CL_DEVICE_NAME>().c_str());
+    }
+    catch(const std::exception &error)
+    {
+      RCLCPP_WARN(node.get_logger(), "Kinect image transforms: CPU fallback (%s)", error.what());
+    }
+  }
+  else
+    RCLCPP_INFO(node.get_logger(), "Kinect image transforms: CPU (CPU backends selected)");
+#else
+  RCLCPP_INFO(node.get_logger(), "Kinect image transforms: CPU (OpenCL not built)");
+#endif
 
   createCameraInfo();
   initTopics(queueSize, base_name);
@@ -988,12 +1040,20 @@ bool Kinect2Bridge::receive(Stream &stream)
   std_msgs::msg::Header header;
   std::vector<cv::Mat> images(COUNT);
   cv::Mat depth;
+#ifdef KINECT_IMAGE_OPENCL
+  GpuFrame gpuFrame;
+#endif
   {
     AcquiredFrames acquired{*stream.listener, {}};
     acquired.listener.waitForNewFrame(acquired.frames);
     // Host ROS time when the SDK frame set is acquired. Derivatives inherit
     // this stamp; independent RGB and depth acquisitions are never paired here.
     header.stamp = node.now();
+#ifdef KINECT_IMAGE_OPENCL
+    if(gpu)
+      acquireGpu(acquired.frames, isColor, requested, gpuFrame);
+    else
+#endif
     if(isColor)
       copyColor(acquired.frames, images, requested);
     else
@@ -1002,6 +1062,11 @@ bool Kinect2Bridge::receive(Stream &stream)
   const size_t frame = stream.received++;
   acquisition.unlock();
 
+#ifdef KINECT_IMAGE_OPENCL
+  if(gpu)
+    processGpu(gpuFrame, isColor, requested, images);
+  else
+#endif
   if(isColor)
     processColor(images, requested);
   else
@@ -1010,6 +1075,92 @@ bool Kinect2Bridge::receive(Stream &stream)
   publishImages(images, header, requested, frame, stream, isColor ? COLOR_HD : IR_SD, isColor ? COUNT : COLOR_HD);
   return true;
 }
+
+#ifdef KINECT_IMAGE_OPENCL
+void Kinect2Bridge::acquireGpu(const libfreenect2::FrameMap &frames, bool isColor,
+                              const std::vector<bool> &requested, GpuFrame &input)
+{
+  if(isColor)
+  {
+    const auto &frame = checkedFrame(frames, Frame::Color, sizeColor);
+    if(std::find(requested.begin() + COLOR_SD_RECT, requested.end(), true) != requested.end())
+    {
+      input.color = gpu->transforms.upload(cv::Mat(sizeColor, CV_8UC4, frame.data));
+      input.rgbx = frame.format == Frame::RGBX;
+      if(requested[COLOR_SD_RECT])
+      {
+        std::lock_guard lock(lockRegSD);
+        gpu->cachedColor = input.color;
+        color.format = frame.format;
+      }
+    }
+  }
+  else
+  {
+    const auto &ir = checkedFrame(frames, Frame::Ir, sizeIr);
+    const auto &depth = checkedFrame(frames, Frame::Depth, sizeIr);
+    if(requested[IR_SD] || requested[IR_SD_RECT])
+      input.ir = gpu->transforms.upload(cv::Mat(sizeIr, CV_32FC1, ir.data));
+    if(std::find(requested.begin() + DEPTH_SD, requested.begin() + COLOR_HD, true) !=
+       requested.begin() + COLOR_HD)
+      input.depth = gpu->transforms.upload(cv::Mat(sizeIr, CV_32FC1, depth.data));
+  }
+}
+
+void Kinect2Bridge::processGpu(const GpuFrame &input, bool isColor, std::vector<bool> &requested,
+                              std::vector<cv::Mat> &images)
+{
+  using View = ImageTransformsOpenCL::View;
+  auto output = [&](Image image) -> cv::Mat * { return requested[image] ? &images[image] : nullptr; };
+  if(isColor)
+  {
+    if(std::find(requested.begin() + COLOR_HD, requested.end(), true) == requested.end())
+      return;
+    auto view = [&](View geometry, Image bgr, Image mono) {
+      gpu->transforms.color(gpu->colorQueue, input.color, input.rgbx, sizeColor, geometry,
+                            output(bgr), output(mono));
+    };
+    view(View::Native, COLOR_HD, MONO_HD);
+    view(View::RectifiedHD, COLOR_HD_RECT, MONO_HD_RECT);
+    view(View::HalfArea, COLOR_QHD, MONO_QHD);
+    view(View::RectifiedQHD, COLOR_QHD_RECT, MONO_QHD_RECT);
+    if(!gpu->loggedColor.exchange(true))
+      RCLCPP_INFO(node.get_logger(), "Completed Kinect RGB OpenCL transform and readback");
+    return;
+  }
+
+  if(requested[COLOR_SD_RECT])
+  {
+    Frame::Format format;
+    cl::Buffer registered;
+    {
+      std::lock_guard lock(lockRegSD);
+      format = color.format;
+      if(format != Frame::Invalid)
+        registered = gpu->registration.apply(gpu->depthQueue, gpu->cachedColor, input.depth);
+    }
+    if(format == Frame::Invalid)
+      requested[COLOR_SD_RECT] = false;
+    else
+    {
+      gpu->transforms.color(gpu->depthQueue, registered, format == Frame::RGBX, sizeIr,
+                            View::Native, output(COLOR_SD_RECT), nullptr);
+      if(!gpu->loggedRegisteredColor.exchange(true))
+        RCLCPP_INFO(node.get_logger(), "Completed Kinect SD color registration and packing on OpenCL");
+    }
+  }
+
+  gpu->transforms.scalar(gpu->depthQueue, input.ir, false, output(IR_SD), output(IR_SD_RECT));
+  // The two registration backends own separate OpenCL/CPU contexts and take
+  // host millimetres. Share the single native readback with raw depth.
+  const bool needsNative = requested[DEPTH_SD] || requested[DEPTH_HD] || requested[DEPTH_QHD];
+  gpu->transforms.scalar(gpu->depthQueue, input.depth, true,
+                         needsNative ? &images[DEPTH_SD] : nullptr, output(DEPTH_SD_RECT));
+  if((input.ir() || needsNative || requested[DEPTH_SD_RECT]) && !gpu->loggedScalar.exchange(true))
+    RCLCPP_INFO(node.get_logger(), "Completed Kinect IR/depth OpenCL transform and readback");
+  processRegisteredDepth(images[DEPTH_SD], requested, images);
+}
+#endif
 
 void Kinect2Bridge::copyIrDepth(const libfreenect2::FrameMap &frames, cv::Mat &depth, std::vector<cv::Mat> &images, const std::vector<bool> &status)
 {
@@ -1097,6 +1248,12 @@ void Kinect2Bridge::processIrDepth(const cv::Mat &depth, std::vector<cv::Mat> &i
   {
     cv::remap(depthShifted, images[DEPTH_SD_RECT], map1Ir, map2Ir, cv::INTER_NEAREST);
   }
+  processRegisteredDepth(depthShifted, status, images);
+}
+
+void Kinect2Bridge::processRegisteredDepth(const cv::Mat &depthShifted, const std::vector<bool> &status,
+                                              std::vector<cv::Mat> &images)
+{
   if(status[DEPTH_QHD])
   {
     std::lock_guard lock(lockRegLowRes);

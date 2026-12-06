@@ -111,6 +111,17 @@ private:
     size_t published = 0;
   };
 
+#ifdef KINECT_IMAGE_OPENCL
+  struct GpuState;
+  struct GpuFrame;
+  std::unique_ptr<GpuState> gpu;
+  void acquireGpu(const libfreenect2::FrameMap &frames, bool isColor,
+                  const std::vector<bool> &requested, GpuFrame &input);
+  void processGpu(const GpuFrame &input, bool isColor, std::vector<bool> &requested,
+                  std::vector<cv::Mat> &images);
+#endif
+  void processRegisteredDepth(const cv::Mat &mirrored, const std::vector<bool> &requested,
+                                 std::vector<cv::Mat> &images);
   void cleanup();
   void requestStop(bool failure);
   void fail(const char *reason);
