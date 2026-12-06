@@ -1,171 +1,181 @@
-# Kinect2 Bridge
+# Kinect v2 bridge
 
-## Maintainer
+The bridge decodes libfreenect2 color and IR/depth frames, produces
+calibrated views, and publishes each requested image through ROS 2
+image_transport. The node namespace and the `base_name` parameter
+determine the topic prefix. The standalone default is `/kinect2/`.
+The namespaced examples below use `/oasis/kinect2/`.
 
-- [Thiemo Wiedemeyer](https://ai.uni-bremen.de/team/thiemo_wiedemeyer) <<wiedemeyer@cs.uni-bremen.de>>, [Institute for Artificial Intelligence](http://ai.uni-bremen.de/), University of Bremen
+## Image and CameraInfo topics
 
-*Note:* ***Please use the GitHub issues*** *for questions and problems regarding the iai_kinect2 package and its components.* ***Do not write emails.***
+The table names the base image topics. Select the transport separately when
+constructing an image_transport subscriber. Every feed supports raw images;
+the last column shows the additional transport in the OASIS configuration.
 
-## Description
+| Base image | Producer | Size | Encoding | CameraInfo | Encoded transport |
+| --- | --- | --- | --- | --- | --- |
+| `hd/image_color` | Bridge | 1920×1080 | `bgr8` | `hd/camera_info` | `compressed` JPEG |
+| `hd/image_color_rect` | Bridge | 1920×1080 | `bgr8` | `hd/camera_info` | `compressed` JPEG |
+| `hd/image_depth_rect` | Bridge | 1920×1080 | `16UC1` | `hd/depth_camera_info` | `compressedDepth` PNG |
+| `hd/image_mono` | Bridge | 1920×1080 | `mono8` | `hd/camera_info` | `compressed` JPEG |
+| `hd/image_mono_rect` | Bridge | 1920×1080 | `mono8` | `hd/camera_info` | `compressed` JPEG |
+| `qhd/image_color` | Bridge | 960×540 | `bgr8` | `qhd/camera_info` | `compressed` JPEG |
+| `qhd/image_color_rect` | Bridge | 960×540 | `bgr8` | `qhd/camera_info` | `compressed` JPEG |
+| `qhd/image_depth_rect` | Bridge | 960×540 | `16UC1` | `qhd/depth_camera_info` | `compressedDepth` PNG |
+| `qhd/image_mono` | Bridge | 960×540 | `mono8` | `qhd/camera_info` | `compressed` JPEG |
+| `qhd/image_mono_rect` | Bridge | 960×540 | `mono8` | `qhd/camera_info` | `compressed` JPEG |
+| `sd/image_color` | OASIS downscaler | 640×360 | `bgr8` | `sd/color_camera_info` | `compressed` JPEG |
+| `sd/image_color_rect` | Bridge | 512×424 | `bgr8` | `sd/camera_info` | `compressed` JPEG |
+| `sd/image_depth` | Bridge | 512×424 | `16UC1` | `sd/camera_info` | `compressedDepth` PNG |
+| `sd/image_depth_rect` | Bridge | 512×424 | `16UC1` | `sd/camera_info` | `compressedDepth` PNG |
+| `sd/image_ir` | Bridge | 512×424 | `mono16` | `sd/camera_info` | `compressed` PNG |
+| `sd/image_ir_rect` | Bridge | 512×424 | `mono16` | `sd/camera_info` | `compressed` PNG |
 
-This is a bridge between [libfreenect2](https://github.com/OpenKinect/libfreenect2) and ROS.
+Depth pixels are unsigned 16-bit millimetres. Zero means invalid or missing
+depth. IR pixels represent unsigned 16-bit intensity. Preserve these values
+when decoding. Diagnostic displays can normalize or colorize their own
+copies. Monochrome color-camera views use `mono8`.
 
-### Highlights
+The bridge reads calibration from `<calib_path>/<serial>/` and falls back
+to the device's camera parameters. The factory RGB fallback has zero
+distortion. In that configuration the HD rectification map is an identity
+map. QHD rectification uses the half-resolution target intrinsics. Subpixel
+resampling can differ from the separate area-resize path.
 
-- delivers up to 30 frames per second on non high end hardware
-- delivers up to 30 frames per second over gigabit ethernet
-- support for compressed image transport
-- utilizes multiple cores and uses special OpenCL based implementation of the depth registration
+The optical frame prefix comes from `base_name_tf` (default `kinect2`).
+RGB, monochrome and HD/QHD registered depth use `<prefix>_rgb_optical_frame`.
+All 512×424 outputs use `<prefix>_ir_optical_frame`. The bridge stamps each
+SDK frame set with the host's ROS clock when it acquires it. Raw depth,
+IR, registered depth and their metadata share the depth acquisition stamp.
+The 512×424 color registration combines the latest available RGB pixels with
+that depth frame. HD and QHD color/mono and the downscaled 640×360 RGB view
+carry the RGB acquisition stamp. Match each image and its CameraInfo by exact
+stamp. RGB and depth frame sets arrive independently.
 
-## Dependencies
+The registered-depth CameraInfo topics carry the target RGB projection and
+zero distortion for the rectified output. A metadata-only subscription
+starts the relevant sensor stream and skips image calculations. Shared
+`sd/camera_info` describes the bridge's 512×424 camera. For a camera
+subscriber on `sd/image_color`, remap its automatically derived
+`sd/camera_info` to `sd/color_camera_info`. For HD/QHD registered depth,
+remap its derived `camera_info` to the corresponding `depth_camera_info`.
+Scope those remaps to the subscriber that needs them. A node consuming
+multiple geometries can subscribe to each metadata topic explicitly.
 
-- ROS Hydro/Indigo
-- OpenCV
-- [libfreenect2](https://github.com/OpenKinect/libfreenect2)
+## Hardware verification
 
-*for the ROS packages look at the package.xml*
+A live Kinect v2 test received frames from all 16 topics individually
+and during a simultaneous capture. Four same-stamp comparisons
+per numerical feed matched raw pixels byte-for-byte after transport
+decoding, covering all four depth outputs and both IR outputs. Unloading
+the live component released the USB device while its neighboring component
+continued running. Reloading it in the same container process resumed frames.
 
-## First steps
+![Live Kinect v2 grid showing all 16 color, monochrome, depth and infrared views](../docs/kinect2-live-topics.png)
 
-For the depth registration the camera intrinsic and extrinsic parameters need to be known. The program reads in the values from the `data/<serialnumber>` folder. For each new sensor you need to add a sub-folder with the serial number of the device as the folder name. In this folder you need to provide 4 yaml files with the intrinsic and extrinsic parameters. These files can be created by the `kinect2_calibration` tool (or you can copy the files provided in one of the other folders, but results can be sub optimal). The device serial number is shown when `kinect2_bridge` or `Protonect` from libfreenect2 is started, it also appears in `dmesg` when you connect the sensor. [More information on calibration](../kinect2_calibration#calibrating-the-kinect-one).
+## Component launch
 
-When `kinect2_bridge` is running you can use the `kinect2_viewer` to display the images or point cloud: `rosrun kinect2_viewer kinect2_viewer sd image` or `rosrun kinect2_viewer kinect2_viewer sd cloud`.
+OASIS loads `kinect2_bridge::Kinect2BridgeComponent` in a camera
+container. The `oasis_perception::ImageDownscalerComponent` runs in a
+separate perception container and subscribes to the QHD raw color image and
+its matching calibration.
 
-## Topics
+OASIS selects an available Intel OpenCL GPU when the installed libfreenect2
+supports it. GPU registration additionally requires `kinect2_registration`
+version 0.0.2 or newer, which returns frame-owned output for each resolution.
+With an eligible decoder and an older registration package it uses CPU
+registration. Without an eligible OpenCL decoder it selects CPU for both.
 
-### HD Topics
+Inspect the live component and topic endpoints from the configured OASIS
+ROS environment.
 
-The images in this topics have a FullHD resolution (1920x1080).
-
-*Note: For correct registration of the depth image to the color image it is needed to perform a calibration.*
-
-```
-/kinect2/hd/camera_info
-/kinect2/hd/image_color
-/kinect2/hd/image_color/compressed
-/kinect2/hd/image_color_rect
-/kinect2/hd/image_color_rect/compressed
-/kinect2/hd/image_depth_rect
-/kinect2/hd/image_depth_rect/compressed
-/kinect2/hd/image_mono
-/kinect2/hd/image_mono/compressed
-/kinect2/hd/image_mono_rect
-/kinect2/hd/image_mono_rect/compressed
-/kinect2/hd/points
-```
-
-### Quater HD Topics
-
-The images in this topics have a quarter FullHD resolution (960x540).
-
-*Note: For correct registration of the depth image to the color image it is needed to perform a calibration.*
-
-```
-/kinect2/qhd/camera_info
-/kinect2/qhd/image_color
-/kinect2/qhd/image_color/compressed
-/kinect2/qhd/image_color_rect
-/kinect2/qhd/image_color_rect/compressed
-/kinect2/qhd/image_depth_rect
-/kinect2/qhd/image_depth_rect/compressed
-/kinect2/qhd/image_mono
-/kinect2/qhd/image_mono/compressed
-/kinect2/qhd/image_mono_rect
-/kinect2/qhd/image_mono_rect/compressed
-/kinect2/qhd/points
-```
-
-### IR/Depth Topics
-
-This are the raw IR and depth images from the sensor (512x424).
-
-*Note: The registration of the color image is available without a calibration. Parameters for the registration are provided by the sensor itself.*
-
-```
-/kinect2/sd/camera_info
-/kinect2/sd/image_color_rect
-/kinect2/sd/image_color_rect/compressed
-/kinect2/sd/image_depth
-/kinect2/sd/image_depth/compressed
-/kinect2/sd/image_depth_rect
-/kinect2/sd/image_depth_rect/compressed
-/kinect2/sd/image_ir
-/kinect2/sd/image_ir/compressed
-/kinect2/sd/image_ir_rect
-/kinect2/sd/image_ir_rect/compressed
-/kinect2/sd/points
-```
-
-## Notes
-
-- Point clouds are only published when the launch file is used. Run `roslaunch kinect2_bridge kinect2_bridge.launch`.
-- Images from the same frame have the same timestamp. Using the `message_filters::sync_policies::ExactTime` policy is recommended.
-
-## Usage
-
-```
-roslaunch kinect2_bridge kinect2_bridge.launch [options:=value]
-base_name:=<string>
-    default: kinect2
-    info:    set base name for all topics
-sensor:=<string>
-    default:
-    info:    serial of the sensor to use
-fps_limit:=<double>
-    default: -1.0
-    info:    limit the frames per second
-calib_path:=<string>
-    default: /home/wiedemeyer/work/src/iai_kinect2/kinect2_bridge/data/
-    info:    path to the calibration files
-use_png:=<bool>
-    default: false
-    info:    Use PNG compression instead of TIFF
-jpeg_quality:=<int>
-    default: 90
-    info:    JPEG quality level from 0 to 100
-png_level:=<int>
-    default: 1
-    info:    PNG compression level from 0 to 9
-depth_method:=<string>
-    default: cuda
-    info:    Use specific depth processing: default, cpu, opengl, opencl, cuda, clkde, cudakde
-depth_device:=<int>
-    default: -1
-    info:    openCL device to use for depth processing
-reg_method:=<string>
-    default: opencl
-    info:    Use specific depth registration: default, cpu, opencl
-reg_device:=<int>
-    default: -1
-    info:    openCL device to use for depth registration
-max_depth:=<double>
-    default: 12.0
-    info:    max depth value
-min_depth:=<double>
-    default: 0.1
-    info:    min depth value
-queue_size:=<int>
-    default: 2
-    info:    queue size of publisher
-bilateral_filter:=<bool>
-    default: true
-    info:    enable bilateral filtering of depth images
-edge_aware_filter:=<bool>
-    default: true
-    info:    enable edge aware filtering of depth images
-publish_tf:=<bool>
-    default: false
-    info:    publish static tf transforms for camera
-base_name_tf:=<string>
-    default: as base_name
-    info:    base name for the tf frames
-worker_threads:=<int>
-    default: 4
-    info:    number of threads used for processing the images
+```sh
+ros2 component list
+ros2 topic info -v /oasis/kinect2/qhd/image_color
+ros2 topic info -v /oasis/kinect2/sd/color_camera_info
 ```
 
-## Key bindings
+The diagnostic CLI uses the same bridge implementation. Only one instance
+can own the USB device. Run the CLI when the sensor is free.
 
-Terminal:
-- `CRTL`+`c`: Quit
+```sh
+ros2 run kinect2_bridge kinect2_bridge --ros-args -r __ns:=/oasis -p base_name:=kinect2
+```
 
+### Sensor settings
+
+Use `sensor` to select a Kinect by serial number. An empty value selects
+the default device. `min_depth` and `max_depth` configure the decoder in
+metres (defaults 0.1 and 12.0). `bilateral_filter` and `edge_aware_filter`
+are enabled by default. These settings act before transport encoding.
+
+`worker_threads` defaults to four. `fps_limit` sets a positive frame-rate
+limit, and its default is -1. `publish_tf` defaults to false. The camera
+serial is printed at startup and identifies the calibration subdirectory.
+The upstream bridge maintainer is Thiemo Wiedemeyer at the University of
+Bremen. [Original driver and calibration instructions](https://github.com/code-iai/iai_kinect2)
+
+## Transport and parameter migration
+
+Image publishers use reliable, volatile QoS with keep-last depth
+`queue_size` (default 2). SDK color frames arrive decoded as BGRX or RGBX.
+The bridge converts demanded images and passes an owning message to
+image_transport. Each plugin runs when it has a subscriber. The
+`<image>.enable_pub_plugins` parameter accepts a subset of the supported
+plugins for that feed, such as `image_transport/raw` and
+`image_transport/compressed`.
+
+For depth, migrate legacy `<image>/compressed` TIFF consumers to
+`<image>` with the `compressedDepth` transport. Its wire payload includes a
+transport header. Use the compressedDepth subscriber to decode it. For IR,
+use `compressed` on the same base topic and leave the subscriber's decode
+mode at its default, `unchanged`, to retain all 16 bits. The driver fixes
+IR compression to PNG and sets the depth plugin's filter maximum to
+65.535 metres, the entire unsigned 16-bit millimetre range. Namespaced
+Lyrical publishers require the upstream image_transport_plugins fix
+`fd3ce11` or equivalent. Before this fix, the 6.2.6 codecs read a
+leading-dot parameter, allowing default JPEG or a 10-metre depth cutoff
+to override the intended signal. The bridge checks for the codec's own
+parameters at startup and reports a missing or incompatible plugin.
+The bridge retires `use_png` and handwritten TIFF publication.
+
+`jpeg_quality` (1–100, default 90) and `png_level` (0–9, default 1)
+supply startup defaults for each bridge publisher. The standard per-image
+plugin parameters take precedence, for example
+`kinect2.hd.image_color.compressed.jpeg_quality`. Limit image remaps to
+names within the node namespace when using namespaced components. Lyrical
+image_transport derives parameter names by removing a namespace-length
+prefix from the resolved image path.
+
+The repository's `kinect2_viewer` and `kinect2_calibration` directories
+contain historical ROS 1 sources and have `COLCON_IGNORE` markers. Their
+old compressed-depth topic and exact RGB/depth synchronization assumptions
+need the transport and acquisition mappings above when ported to ROS 2.
+
+## Review an unpublished bridge
+
+Use the OASIS-managed libfreenect2, calibration/registration and transport
+dependencies. Keep the deployed Kinect pin in the OASIS manifest while
+reviewing local commits. From an OASIS ROS shell with the merged dependency
+install sourced, run these commands in Bash from the root of this checkout
+to build a separate merged overlay.
+
+```bash
+source_dir="$(pwd -P)"
+review_dir="$(mktemp -d)"
+cd "$review_dir"
+colcon build --merge-install --base-paths "$source_dir" \
+  --packages-select kinect2_registration kinect2_bridge --cmake-args -DBUILD_TESTING=ON
+. install/local_setup.bash
+colcon test --merge-install --base-paths "$source_dir" \
+  --packages-select kinect2_registration kinect2_bridge
+colcon test-result --verbose
+ros2 pkg prefix kinect2_bridge
+```
+
+Confirm the component container inherits this overlay before loading the
+bridge. On Linux, check the container PID's `/proc/<pid>/maps` for the
+loaded bridge component, registration, OpenCL runtime and transport plugins.
+For a static libfreenect2 build, check the bridge's CMake link command
+for `libfreenect2.a`. Check the SDK startup log to verify which device
+it selected.
