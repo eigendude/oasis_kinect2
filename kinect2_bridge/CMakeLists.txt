@@ -248,6 +248,12 @@ install(DIRECTORY
 ################################################################################
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_bridge test/test_bridge.cpp TIMEOUT 90)
+  if(TARGET test_bridge)
+    target_link_libraries(test_bridge kinect2_bridge_component)
+  endif()
+
   find_package(ament_lint_auto REQUIRED)
 
   # Copyright and license must be present in all source files

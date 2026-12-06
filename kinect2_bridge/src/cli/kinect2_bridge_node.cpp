@@ -12,6 +12,7 @@
 #include "bridge/kinect2_bridge.h"
 #include "kinect2_bridge/kinect2_definitions.h"
 
+#include <chrono>
 #include <iostream>
 #include <memory>
 #include <rclcpp/rclcpp.hpp>
@@ -97,24 +98,25 @@ int main(int argc, char **argv)
     }
   }
 
-  std::shared_ptr<rclcpp::Node> node = std::make_shared<rclcpp::Node>(ROS_NODE_NAME);
-
-  Kinect2Bridge kinect2Bridge{*node};
-  if (!kinect2Bridge.start())
+  int result = 1;
+  try
   {
-    OUT_ERROR(node->get_logger(), "Failed to start kinect2_bridge");
-    return 1;
+    auto node = std::make_shared<rclcpp::Node>(ROS_NODE_NAME);
+    Kinect2Bridge bridge(*node);
+    if(bridge.start())
+    {
+      rclcpp::executors::SingleThreadedExecutor executor;
+      executor.add_node(node);
+      while(rclcpp::ok() && !bridge.hasFailed())
+        executor.spin_once(std::chrono::milliseconds(100));
+      bridge.stop();
+      result = bridge.hasFailed() ? 1 : 0;
+    }
   }
-
-  if (!rclcpp::ok())
+  catch(const std::exception &error)
   {
-    OUT_ERROR(node->get_logger(), "rclcpp::ok failed!");
-    return -1;
+    std::cerr << "kinect2_bridge: " << error.what() << std::endl;
   }
-
-  rclcpp::spin(node);
-
-  kinect2Bridge.stop();
-
   rclcpp::shutdown();
+  return result;
 }

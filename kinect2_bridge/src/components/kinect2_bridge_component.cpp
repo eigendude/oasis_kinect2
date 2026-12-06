@@ -11,7 +11,6 @@
 
 #include "bridge/kinect2_bridge.h"
 
-#include <memory>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_components/register_node_macro.hpp>
 #include <stdexcept>
@@ -24,24 +23,14 @@ class Kinect2BridgeComponent : public rclcpp::Node
 {
 public:
   explicit Kinect2BridgeComponent(const rclcpp::NodeOptions& options)
-    : rclcpp::Node(ROS_COMPONENT_NAME, options)
+    : rclcpp::Node(ROS_COMPONENT_NAME, options), kinect2Bridge(*this)
   {
-    kinect2Bridge = std::make_unique<Kinect2Bridge>(*this);
-    if (!kinect2Bridge->start())
+    if (!kinect2Bridge.start())
       throw std::runtime_error("Failed to start kinect2_bridge");
   }
 
-  ~Kinect2BridgeComponent() override
-  {
-    if (kinect2Bridge)
-    {
-      kinect2Bridge->stop();
-      kinect2Bridge.reset();
-    }
-  }
-
 private:
-  std::unique_ptr<Kinect2Bridge> kinect2Bridge;
+  Kinect2Bridge kinect2Bridge;
 };
 }
 

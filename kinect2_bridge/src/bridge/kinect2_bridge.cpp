@@ -29,6 +29,7 @@
 
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -41,6 +42,49 @@
 #endif
 
 using namespace std::chrono_literals;
+
+namespace
+{
+using libfreenect2::Frame;
+
+// The listener owns queued frames; the sole reader owns each dequeued map
+// until release, including when validation or an OpenCV operation throws.
+struct AcquiredFrames
+{
+  libfreenect2::SyncMultiFrameListener &listener;
+  libfreenect2::FrameMap frames;
+
+  ~AcquiredFrames()
+  {
+    if(!frames.empty())
+      listener.release(frames);
+  }
+};
+
+const Frame &checkedFrame(const libfreenect2::FrameMap &frames, Frame::Type type, const cv::Size &size)
+{
+  const auto *frame = frames.at(type);
+  if(!frame || frame->status != 0)
+    throw std::runtime_error(type == Frame::Color ? "RGB packet processor failure" : "IR/depth packet processor failure");
+  const bool validFormat = type == Frame::Color ? frame->format == Frame::BGRX || frame->format == Frame::RGBX
+                                                 : frame->format == Frame::Float;
+  if(!validFormat || !frame->data || frame->bytes_per_pixel != 4 ||
+     frame->width != static_cast<size_t>(size.width) || frame->height != static_cast<size_t>(size.height))
+    throw std::runtime_error("Invalid Kinect frame format or dimensions");
+  return *frame;
+}
+
+// Called under the backend's registration lock. Both backends return
+// frame-owned pixels on success; reject incomplete results before encoding.
+void registerDepth(DepthRegistration &backend, rclcpp::Logger logger, const cv::Mat &depth,
+                   const cv::Size &size, cv::Mat &output)
+{
+  if(!backend.registerDepth(logger, depth, output) || output.empty() || output.size() != size ||
+     output.type() != CV_16UC1)
+    throw std::runtime_error("Depth registration failed for " + std::to_string(size.width) +
+                             "x" + std::to_string(size.height));
+}
+}
 
 Kinect2Bridge::Kinect2Bridge(rclcpp::Node& node)
   : node(node), sizeColor(1920, 1080), sizeIr(512, 424), sizeLowRes(sizeColor.width / 2, sizeColor.height / 2),
@@ -71,77 +115,135 @@ Kinect2Bridge::Kinect2Bridge(rclcpp::Node& node)
   this->node.declare_parameter<int>("worker_threads", 4);
 }
 
+Kinect2Bridge::~Kinect2Bridge()
+{
+  stop();
+}
+
+bool Kinect2Bridge::hasFailed() const
+{
+  return session == Session::Failed;
+}
+
 bool Kinect2Bridge::start()
 {
-  if(running)
+  std::lock_guard gate(callbacks->mutex);
+  if(session != Session::New)
   {
-    OUT_ERROR(node.get_logger(), "kinect2_bridge is already running!");
+    OUT_ERROR(node.get_logger(), "A Kinect2Bridge can only be started once");
     return false;
   }
-  if(!initialize())
+
+  try
   {
-    OUT_ERROR(node.get_logger(), "Initialization failed!");
-    return false;
-  }
-  running = true;
+    if(!initialize())
+      throw std::runtime_error("Kinect initialization failed");
 
-  if(publishTF)
+    nextFrame = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::seconds>(deltaT);
+    session = Session::Running;
+    callbacks->bridge = this;
+    startTimers();
+    if(publishTF)
+      tfPublisher = std::thread(&Kinect2Bridge::publishStaticTF, this);
+    for(size_t i = 0; i < threads.size(); ++i)
+      threads[i] = startWorker(i);
+    return true;
+  }
+  catch(const std::exception &error)
   {
-    tfPublisher = std::thread(&Kinect2Bridge::publishStaticTF, this);
+    fail(error.what());
   }
-
-  for(size_t i = 0; i < threads.size(); ++i)
+  catch(...)
   {
-    threads[i] = std::thread(&Kinect2Bridge::threadDispatcher, this, i);
+    fail("Unknown Kinect startup failure");
   }
+  cleanup();
+  return false;
+}
 
-  setupMainThread();
+std::thread Kinect2Bridge::startWorker(size_t id)
+{
+  return std::thread(&Kinect2Bridge::threadDispatcher, this, id);
+}
 
-  return true;
+void Kinect2Bridge::requestStop(bool failure)
+{
+  {
+    std::lock_guard lock(stateMutex);
+    if(session != Session::Failed)
+      session = failure ? Session::Failed : Session::Stopped;
+  }
+  publicationChanged.notify_all();
+}
+
+void Kinect2Bridge::fail(const char *reason)
+{
+  requestStop(true);
+  OUT_ERROR(node.get_logger(), reason);
 }
 
 void Kinect2Bridge::stop()
 {
-  if(!running)
+  std::lock_guard gate(callbacks->mutex);
+  cleanup();
+}
+
+void Kinect2Bridge::cleanup()
+{
+  callbacks->bridge = nullptr;
+  requestStop(false);
+  auto cancelTimer = [this](rclcpp::TimerBase::SharedPtr &timer) {
+    if(!timer)
+      return;
+    try
+    {
+      timer->cancel();
+    }
+    catch(const std::exception &error)
+    {
+      fail(error.what());
+    }
+    timer.reset();
+  };
+  cancelTimer(checkTimer);
+  cancelTimer(mainTimer);
+
+  for(auto &thread : threads)
   {
-    OUT_ERROR(node.get_logger(), "kinect2_bridge is not running!");
-    return;
+    if(thread.joinable())
+      thread.join();
   }
-  running = false;
-
-  checkTimer->cancel();
-  mainTimer->cancel();
-
-  checkTimer->reset();
-  mainTimer->reset();
-
-  for(size_t i = 0; i < threads.size(); ++i)
-  {
-    threads[i].join();
-  }
-
-  if(publishTF)
-  {
+  threads.clear();
+  if(tfPublisher.joinable())
     tfPublisher.join();
-  }
 
-  if(deviceActive && !device->stop())
+  if(device)
   {
-    OUT_ERROR(node.get_logger(), "could not stop device!");
+    try
+    {
+      if(deviceActive && !device->stop())
+        fail("Could not stop Kinect device");
+      if(!device->close())
+        fail("Could not close Kinect device");
+    }
+    catch(const std::exception &error)
+    {
+      fail(error.what());
+    }
+    catch(...)
+    {
+      fail("Unknown Kinect device shutdown failure");
+    }
+    deviceActive = false;
+    // The SDK destructor unregisters the device and destroys its pipeline.
+    // In particular, listeners must outlive the pipeline's packet processors.
+    device.reset();
   }
-
-  if(!device->close())
-  {
-    OUT_ERROR(node.get_logger(), "could not close device!");
-  }
-
-  delete listenerIrDepth;
-  delete listenerColor;
-  delete registration;
-
-  delete depthRegLowRes;
-  delete depthRegHighRes;
-
+  colorStream.listener.reset();
+  depthStream.listener.reset();
+  registration.reset();
+  depthRegLowRes.reset();
+  depthRegHighRes.reset();
   imagePubs.clear();
   compressedPubs.clear();
   infoHDPub.reset();
@@ -225,12 +327,8 @@ bool Kinect2Bridge::initialize()
 
   initCompression(jpeg_quality, png_level, use_png);
 
-  if(!initPipeline(depth_method, depth_dev))
-  {
-    return false;
-  }
-
-  if(!initDevice(sensor))
+  device = openDevice(sensor, depth_method, depth_dev);
+  if(!device || !initDevice(sensor))
   {
     return false;
   }
@@ -241,12 +339,6 @@ bool Kinect2Bridge::initialize()
 
   if(!initRegistration(reg_method, reg_dev, maxDepth))
   {
-    if(!device->close())
-    {
-      OUT_ERROR(node.get_logger(), "could not close device!");
-    }
-    delete listenerIrDepth;
-    delete listenerColor;
     return false;
   }
 
@@ -289,92 +381,89 @@ bool Kinect2Bridge::initRegistration(const std::string &method, const int32_t de
   }
 
   rclcpp::Logger logger{node.get_logger()};
-  depthRegLowRes = DepthRegistration::New(logger, reg);
-  depthRegHighRes = DepthRegistration::New(logger, reg);
+  depthRegLowRes.reset(DepthRegistration::New(logger, reg));
+  depthRegHighRes.reset(DepthRegistration::New(logger, reg));
 
-  if(!depthRegLowRes->init(logger, cameraMatrixLowRes, sizeLowRes, cameraMatrixDepth, sizeIr, distortionDepth, rotation, translation, 0.5f, maxDepth, device) ||
+  if(!depthRegLowRes || !depthRegHighRes ||
+     !depthRegLowRes->init(logger, cameraMatrixLowRes, sizeLowRes, cameraMatrixDepth, sizeIr, distortionDepth, rotation, translation, 0.5f, maxDepth, device) ||
      !depthRegHighRes->init(logger, cameraMatrixColor, sizeColor, cameraMatrixDepth, sizeIr, distortionDepth, rotation, translation, 0.5f, maxDepth, device))
   {
-    delete depthRegLowRes;
-    delete depthRegHighRes;
     return false;
   }
 
-  registration = new libfreenect2::Registration(irParams, colorParams);
+  registration = std::make_unique<libfreenect2::Registration>(irParams, colorParams);
 
   return true;
 }
 
-bool Kinect2Bridge::initPipeline(const std::string &method, const int32_t device)
+std::unique_ptr<libfreenect2::PacketPipeline> Kinect2Bridge::createPipeline(const std::string &method, const int32_t device)
 {
   if(method == "default")
   {
 #ifdef LIBFREENECT2_WITH_CUDA_SUPPORT
-    packetPipeline = new libfreenect2::CudaPacketPipeline(device);
+    return std::make_unique<libfreenect2::CudaPacketPipeline>(device);
 #elif defined(LIBFREENECT2_WITH_OPENCL_SUPPORT)
-    packetPipeline = new libfreenect2::OpenCLPacketPipeline(device);
+    return std::make_unique<libfreenect2::OpenCLPacketPipeline>(device);
 #elif defined(LIBFREENECT2_WITH_OPENGL_SUPPORT)
-    packetPipeline = new libfreenect2::OpenGLPacketPipeline();
+    return std::make_unique<libfreenect2::OpenGLPacketPipeline>();
 #else
-    packetPipeline = new libfreenect2::CpuPacketPipeline();
+    return std::make_unique<libfreenect2::CpuPacketPipeline>();
 #endif
   }
   else if(method == "cpu")
   {
-    packetPipeline = new libfreenect2::CpuPacketPipeline();
+    return std::make_unique<libfreenect2::CpuPacketPipeline>();
   }
   else if(method == "cuda")
   {
 #ifdef LIBFREENECT2_WITH_CUDA_SUPPORT
-    packetPipeline = new libfreenect2::CudaPacketPipeline(device);
+    return std::make_unique<libfreenect2::CudaPacketPipeline>(device);
 #else
     OUT_ERROR(node.get_logger(), "Cuda depth processing is not available!");
-    return false;
+    return nullptr;
 #endif
   }
   else if(method == "opencl")
   {
 #ifdef LIBFREENECT2_WITH_OPENCL_SUPPORT
-    packetPipeline = new libfreenect2::OpenCLPacketPipeline(device);
+    return std::make_unique<libfreenect2::OpenCLPacketPipeline>(device);
 #else
     OUT_ERROR(node.get_logger(), "OpenCL depth processing is not available!");
-    return false;
+    return nullptr;
 #endif
   }
   else if(method == "opengl")
   {
 #ifdef LIBFREENECT2_WITH_OPENGL_SUPPORT
-    packetPipeline = new libfreenect2::OpenGLPacketPipeline();
+    return std::make_unique<libfreenect2::OpenGLPacketPipeline>();
 #else
     OUT_ERROR(node.get_logger(), "OpenGL depth processing is not available!");
-    return false;
+    return nullptr;
 #endif
   }
   else if(method == "clkde")
   {
 #ifdef LIBFREENECT2_WITH_OPENCL_SUPPORT
-    packetPipeline = new libfreenect2::OpenCLKdePacketPipeline(device);
+    return std::make_unique<libfreenect2::OpenCLKdePacketPipeline>(device);
 #else
     OUT_ERROR(node.get_logger(), "OpenCL depth processing is not available!");
-    return false;
+    return nullptr;
 #endif
   }
   else if(method == "cudakde")
   {
 #ifdef LIBFREENECT2_WITH_CUDA_SUPPORT
-    packetPipeline = new libfreenect2::CudaKdePacketPipeline(device);
+    return std::make_unique<libfreenect2::CudaKdePacketPipeline>(device);
 #else
     OUT_ERROR(node.get_logger(), "Cuda depth processing is not available!");
-    return false;
+    return nullptr;
 #endif
   }
   else
   {
     OUT_ERROR(node.get_logger(), "Unknown depth processing method: " << method);
-    return false;
+    return nullptr;
   }
-
-  return true;
 }
 
 void Kinect2Bridge::initConfig(const bool bilateral_filter, const bool edge_aware_filter, const double minDepth, const double maxDepth)
@@ -441,8 +530,6 @@ void Kinect2Bridge::initTopics(const int32_t queueSize, const std::string &base_
 
   imagePubs.reserve(COUNT);
   compressedPubs.reserve(COUNT);
-  auto cbStatus = std::bind(&Kinect2Bridge::callbackStatus, this);
-  auto cbMain = std::bind(&Kinect2Bridge::main, this);
 
   using ImgMsg = sensor_msgs::msg::Image;
   using CompressedImageMsg = sensor_msgs::msg::CompressedImage;
@@ -456,12 +543,41 @@ void Kinect2Bridge::initTopics(const int32_t queueSize, const std::string &base_
   infoHDPub = node.create_publisher<CameraInfoMsg>(base_name + K2_TOPIC_HD + K2_TOPIC_INFO, queueSize);
   infoQHDPub = node.create_publisher<CameraInfoMsg>(base_name + K2_TOPIC_QHD + K2_TOPIC_INFO, queueSize);
   infoIRPub = node.create_publisher<CameraInfoMsg>(base_name + K2_TOPIC_SD + K2_TOPIC_INFO, queueSize);
-
-  checkTimer = node.create_wall_timer(100ms, cbStatus);
-  mainTimer = node.create_wall_timer(10ms, cbMain);
 }
 
-bool Kinect2Bridge::initDevice(std::string &sensor)
+void Kinect2Bridge::startTimers()
+{
+  auto callback = [gate = callbacks](void (Kinect2Bridge::*method)()) {
+    return [gate, method] {
+      std::lock_guard lock(gate->mutex);
+      auto *bridge = gate->bridge;
+      if(!bridge)
+        return;
+      try
+      {
+        if(!bridge->hasFailed())
+          (bridge->*method)();
+      }
+      catch(const std::exception &error)
+      {
+        bridge->fail(error.what());
+      }
+      catch(...)
+      {
+        bridge->fail("Unknown Kinect timer failure");
+      }
+      // An executor thread can reap a failed component without joining itself
+      // or shutting down the container. The gate already excludes teardown.
+      if(bridge->hasFailed())
+        bridge->cleanup();
+    };
+  };
+  checkTimer = node.create_wall_timer(100ms, callback(&Kinect2Bridge::callbackStatus));
+  mainTimer = node.create_wall_timer(10ms, callback(&Kinect2Bridge::main));
+}
+
+std::unique_ptr<libfreenect2::Freenect2Device> Kinect2Bridge::openDevice(
+    std::string &sensor, const std::string &method, int32_t depthDevice)
 {
   bool deviceFound = false;
   const int numOfDevs = freenect2.enumerateDevices();
@@ -469,8 +585,7 @@ bool Kinect2Bridge::initDevice(std::string &sensor)
   if(numOfDevs <= 0)
   {
     OUT_ERROR(node.get_logger(), "no Kinect2 devices found!");
-    delete packetPipeline;
-    return false;
+    return nullptr;
   }
 
   if(sensor.empty())
@@ -489,33 +604,32 @@ bool Kinect2Bridge::initDevice(std::string &sensor)
   if(!deviceFound)
   {
     OUT_ERROR(node.get_logger(), "Device with serial '" << sensor << "' not found!");
-    delete packetPipeline;
-    return false;
+    return nullptr;
   }
 
-  device = freenect2.openDevice(sensor, packetPipeline);
+  auto pipeline = createPipeline(method, depthDevice);
+  if(!pipeline)
+    return nullptr;
 
-  if(device == 0)
-  {
-    OUT_INFO(node.get_logger(), "no device connected or failure opening the default one!");
-    return false;
-  }
+  // openDevice consumes the pipeline even when it fails.
+  return std::unique_ptr<libfreenect2::Freenect2Device>(freenect2.openDevice(sensor, pipeline.release()));
+}
 
-  listenerColor = new libfreenect2::SyncMultiFrameListener(libfreenect2::Frame::Color);
-  listenerIrDepth = new libfreenect2::SyncMultiFrameListener(libfreenect2::Frame::Ir | libfreenect2::Frame::Depth);
-
-  device->setColorFrameListener(listenerColor);
-  device->setIrAndDepthFrameListener(listenerIrDepth);
+bool Kinect2Bridge::initDevice(const std::string &sensor)
+{
+  colorStream.listener = std::make_unique<libfreenect2::SyncMultiFrameListener>(Frame::Color);
+  depthStream.listener = std::make_unique<libfreenect2::SyncMultiFrameListener>(Frame::Ir | Frame::Depth);
+  device->setColorFrameListener(colorStream.listener.get());
+  device->setIrAndDepthFrameListener(depthStream.listener.get());
 
   OUT_INFO(node.get_logger(), "starting kinect2");
   if(!device->start())
   {
     OUT_ERROR(node.get_logger(), "could not start device!");
-    delete listenerIrDepth;
-    delete listenerColor;
     return false;
   }
 
+  deviceActive = true;
   OUT_INFO(node.get_logger(), "device serial: " FG_CYAN << sensor << NO_COLOR);
   OUT_INFO(node.get_logger(), "device firmware: " FG_CYAN << device->getFirmwareVersion() << NO_COLOR);
 
@@ -525,10 +639,10 @@ bool Kinect2Bridge::initDevice(std::string &sensor)
   if(!device->stop())
   {
     OUT_ERROR(node.get_logger(), "could not stop device!");
-    delete listenerIrDepth;
-    delete listenerColor;
     return false;
   }
+
+  deviceActive = false;
 
   OUT_DEBUG(node.get_logger(), "default ir camera parameters: ");
   OUT_DEBUG(node.get_logger(), "fx: " FG_CYAN << irParams.fx << NO_COLOR ", fy: " FG_CYAN << irParams.fy << NO_COLOR ", cx: " FG_CYAN << irParams.cx << NO_COLOR ", cy: " FG_CYAN << irParams.cy << NO_COLOR);
@@ -720,64 +834,36 @@ void Kinect2Bridge::createCameraInfo(const cv::Size &size, const cv::Mat &camera
 
 void Kinect2Bridge::callbackStatus()
 {
-  bool isSubscribedDepth = false;
-  bool isSubscribedColor = false;
-
-  lockStatus.lock();
-  clientConnected = updateStatus(isSubscribedColor, isSubscribedDepth);
-  bool error = false;
-
-  if(clientConnected && !deviceActive)
+  bool color, depth;
   {
-    OUT_INFO(node.get_logger(), "client connected. starting device...");
-    if(!device->startStreams(isSubscribedColor, isSubscribedDepth))
-    {
-      OUT_ERROR(node.get_logger(), "could not start device!");
-      error = true;
-    }
-    else
-    {
-      deviceActive = true;
-    }
+    std::lock_guard lock(stateMutex);
+    if(session != Session::Running)
+      return;
+    updateStatus(color, depth);
+    if(color == colorStream.enabled && depth == depthStream.enabled)
+      return;
+    colorStream.enabled = colorStream.pending = false;
+    depthStream.enabled = depthStream.pending = false;
   }
-  else if(!clientConnected && deviceActive)
-  {
-    OUT_INFO(node.get_logger(), "no clients connected. stopping device...");
-    if(!device->stop())
-    {
-      OUT_ERROR(node.get_logger(), "could not stop device!");
-      error = true;
-    }
-    else
-    {
-      deviceActive = false;
-    }
-  }
-  else if(deviceActive && (isSubscribedColor != this->isSubscribedColor || isSubscribedDepth != this->isSubscribedDepth))
+
+  if(deviceActive)
   {
     if(!device->stop())
-    {
-      OUT_ERROR(node.get_logger(), "could not stop device!");
-      error = true;
-    }
-    else if(!device->startStreams(isSubscribedColor, isSubscribedDepth))
-    {
-      OUT_ERROR(node.get_logger(), "could not start device!");
-      error = true;
-      deviceActive = false;
-    }
+      throw std::runtime_error("Could not stop Kinect streams");
+    deviceActive = false;
   }
-  this->isSubscribedColor = isSubscribedColor;
-  this->isSubscribedDepth = isSubscribedDepth;
-  lockStatus.unlock();
-
-  if(error)
+  if((color || depth) && session == Session::Running)
   {
-    stop();
+    if(!device->startStreams(color, depth))
+      throw std::runtime_error("Could not start Kinect streams");
+    deviceActive = true;
+    std::lock_guard lock(stateMutex);
+    colorStream.enabled = colorStream.pending = color;
+    depthStream.enabled = depthStream.pending = depth;
   }
 }
 
-bool Kinect2Bridge::updateStatus(bool &isSubscribedColor, bool &isSubscribedDepth)
+void Kinect2Bridge::updateStatus(bool &isSubscribedColor, bool &isSubscribedDepth)
 {
   isSubscribedDepth = false;
   isSubscribedColor = false;
@@ -813,292 +899,167 @@ bool Kinect2Bridge::updateStatus(bool &isSubscribedColor, bool &isSubscribedDept
   {
     isSubscribedDepth = true;
   }
-
-  return isSubscribedColor || isSubscribedDepth;
-}
-
-void Kinect2Bridge::setupMainThread()
-{
-  nextFrame = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::seconds>(deltaT);
-  fpsTime = std::chrono::steady_clock::now();
-  nextColor = true;
-  nextIrDepth = true;
 }
 
 void Kinect2Bridge::main()
 {
+  std::lock_guard lock(stateMutex);
+  const auto now = std::chrono::steady_clock::now();
   if(!deviceActive)
+    nextFrame = now + 10ms + deltaT;
+  else if(now >= nextFrame)
   {
-    fpsTime =  std::chrono::steady_clock::now() + 10ms;
-    nextFrame = fpsTime + deltaT;
-    return;
-  }
-
-  auto now = std::chrono::steady_clock::now();
-
-  if(now - fpsTime >= 3.0s)
-    fpsTime = now;
-
-  if(now >= nextFrame)
-  {
-    nextColor = true;
-    nextIrDepth = true;
+    colorStream.pending = colorStream.enabled;
+    depthStream.pending = depthStream.enabled;
     nextFrame += deltaT;
-  }
-
-  if(!deviceActive)
-  {
-    oldFrameIrDepth = frameIrDepth;
-    oldFrameColor = frameColor;
-    lockTime.lock();
-    elapsedTimeColor = 0s;
-    elapsedTimeIrDepth = 0s;
-    lockTime.unlock();
   }
 }
 
 void Kinect2Bridge::threadDispatcher(const size_t id)
 {
-  setThreadName("Worker" + std::to_string(id));
-  const size_t checkFirst = id % 2;
-  bool processedFrame = false;
-  int oldNice = nice(0);
-  oldNice = nice(19 - oldNice);
-
-  for(; running && rclcpp::ok();)
+  try
   {
-    processedFrame = false;
-
-    for(size_t i = 0; i < 2; ++i)
+    setThreadName("Worker" + std::to_string(id));
+    int oldNice = nice(0);
+    oldNice = nice(19 - oldNice);
+    Stream &first = (id % 2 == 0) ? depthStream : colorStream;
+    Stream &second = (id % 2 == 0) ? colorStream : depthStream;
+    while(session == Session::Running)
     {
-      if(i == checkFirst)
-      {
-        if(nextIrDepth && lockIrDepth.try_lock())
-        {
-          nextIrDepth = false;
-          receiveIrDepth();
-          processedFrame = true;
-        }
-      }
-      else
-      {
-        if(nextColor && lockColor.try_lock())
-        {
-          nextColor = false;
-          receiveColor();
-          processedFrame = true;
-        }
-      }
+      const bool receivedFirst = receive(first);
+      if(!receive(second) && !receivedFirst)
+        std::this_thread::sleep_for(1ms);
     }
-
-    if(!processedFrame)
-    {
-      std::this_thread::sleep_for(1ms);
-    }
+  }
+  catch(const std::exception &error)
+  {
+    fail(error.what());
+  }
+  catch(...)
+  {
+    fail("Unknown Kinect worker failure");
   }
 }
 
-void Kinect2Bridge::receiveIrDepth()
+bool Kinect2Bridge::receive(Stream &stream)
 {
-  libfreenect2::FrameMap frames;
-  cv::Mat depth, ir;
+  std::unique_lock acquisition(stream.acquisition, std::try_to_lock);
+  if(!acquisition)
+    return false;
+
+  std::vector<Status> requested;
+  {
+    std::lock_guard lock(stateMutex);
+    // Only this reader can clear readiness. Some SDK builds ignore timed
+    // waits, so never enter the SDK wait until a complete set is available.
+    if(session != Session::Running || !stream.pending || !stream.listener->hasNewFrame())
+      return false;
+    stream.pending = false;
+    requested = status;
+  }
+
+  const bool isColor = &stream == &colorStream;
   std_msgs::msg::Header header;
   std::vector<cv::Mat> images(COUNT);
-  std::vector<Status> status = this->status;
-  size_t frame;
-
-  if(!receiveFrames(listenerIrDepth, frames))
+  cv::Mat depth;
   {
-    lockIrDepth.unlock();
-    return;
+    AcquiredFrames acquired{*stream.listener, {}};
+    acquired.listener.waitForNewFrame(acquired.frames);
+    header = isColor ? createHeader(lastColor, lastDepth) : createHeader(lastDepth, lastColor);
+    if(isColor)
+      copyColor(acquired.frames, images, requested);
+    else
+      copyIrDepth(acquired.frames, depth, images, requested);
   }
-  auto now = std::chrono::steady_clock::now();
+  const size_t frame = stream.received++;
+  acquisition.unlock();
 
-  header = createHeader(lastDepth, lastColor);
+  if(isColor)
+    processColor(images, requested);
+  else
+    processIrDepth(depth, images, requested);
 
-  libfreenect2::Frame *irFrame = frames[libfreenect2::Frame::Ir];
-  libfreenect2::Frame *depthFrame = frames[libfreenect2::Frame::Depth];
+  publishImages(images, header, requested, frame, stream, isColor ? COLOR_HD : IR_SD, isColor ? COUNT : COLOR_HD);
+  return true;
+}
 
-  if(irFrame->status != 0 || depthFrame->status != 0)
-  {
-    listenerIrDepth->release(frames);
-    lockIrDepth.unlock();
-    running = false;
-    OUT_ERROR(node.get_logger(), "failure in depth packet processor from libfreenect2");
-    return;
-  }
-  if(irFrame->format != libfreenect2::Frame::Float || depthFrame->format != libfreenect2::Frame::Float)
-  {
-    listenerIrDepth->release(frames);
-    lockIrDepth.unlock();
-    running = false;
-    OUT_ERROR(node.get_logger(), "received invalid frame format");
-    return;
-  }
-
-  frame = frameIrDepth++;
-
+void Kinect2Bridge::copyIrDepth(const libfreenect2::FrameMap &frames, cv::Mat &depth, std::vector<cv::Mat> &images, const std::vector<Status> &status)
+{
+  const auto &irFrame = checkedFrame(frames, Frame::Ir, sizeIr);
+  const auto &depthFrame = checkedFrame(frames, Frame::Depth, sizeIr);
   if(status[COLOR_SD_RECT] || status[DEPTH_SD] || status[DEPTH_SD_RECT] || status[DEPTH_QHD] || status[DEPTH_HD])
-  {
-    cv::Mat(depthFrame->height, depthFrame->width, CV_32FC1, depthFrame->data).copyTo(depth);
-  }
-
+    cv::Mat(sizeIr, CV_32FC1, depthFrame.data).copyTo(depth);
   if(status[IR_SD] || status[IR_SD_RECT])
-  {
-    ir = cv::Mat(irFrame->height, irFrame->width, CV_32FC1, irFrame->data);
-    ir.convertTo(images[IR_SD], CV_16U);
-  }
-
-  listenerIrDepth->release(frames);
-  lockIrDepth.unlock();
-
-  processIrDepth(depth, images, status);
-
-  publishImages(images, header, status, frame, pubFrameIrDepth, IR_SD, COLOR_HD);
-
-  auto elapsed = std::chrono::steady_clock::now() - now;
-  lockTime.lock();
-  elapsedTimeIrDepth += elapsed;
-  lockTime.unlock();
+    cv::Mat(sizeIr, CV_32FC1, irFrame.data).convertTo(images[IR_SD], CV_16U);
 }
 
-void Kinect2Bridge::receiveColor()
+void Kinect2Bridge::copyColor(const libfreenect2::FrameMap &frames, std::vector<cv::Mat> &images, const std::vector<Status> &status)
 {
-  libfreenect2::FrameMap frames;
-  std_msgs::msg::Header header;
-  std::vector<cv::Mat> images(COUNT);
-  std::vector<Status> status = this->status;
-  size_t frame;
-
-  if(!receiveFrames(listenerColor, frames))
-  {
-    lockColor.unlock();
-    return;
-  }
-  auto now = std::chrono::steady_clock::now();
-
-  header = createHeader(lastColor, lastDepth);
-
-  libfreenect2::Frame *colorFrame = frames[libfreenect2::Frame::Color];
-
-  if(colorFrame->status != 0)
-  {
-    listenerColor->release(frames);
-    lockIrDepth.unlock();
-    running = false;
-    OUT_ERROR(node.get_logger(), "failure in rgb packet processor from libfreenect2");
-    return;
-  }
-  if(colorFrame->format != libfreenect2::Frame::BGRX && colorFrame->format != libfreenect2::Frame::RGBX)
-  {
-    listenerColor->release(frames);
-    lockIrDepth.unlock();
-    running = false;
-    OUT_ERROR(node.get_logger(), "received invalid frame format");
-    return;
-  }
-
-  frame = frameColor++;
-
-  cv::Mat color = cv::Mat(colorFrame->height, colorFrame->width, CV_8UC4, colorFrame->data);
+  const auto &frame = checkedFrame(frames, Frame::Color, sizeColor);
   if(status[COLOR_SD_RECT])
   {
-    lockRegSD.lock();
-    memcpy(this->color.data, colorFrame->data, sizeColor.width * sizeColor.height * 4);
-    this->color.format = colorFrame->format;
-    lockRegSD.unlock();
+    std::lock_guard lock(lockRegSD);
+    memcpy(color.data, frame.data, frame.width * frame.height * frame.bytes_per_pixel);
+    color.format = frame.format;
   }
   if(status[COLOR_HD] || status[COLOR_HD_RECT] || status[COLOR_QHD] || status[COLOR_QHD_RECT] ||
      status[MONO_HD] || status[MONO_HD_RECT] || status[MONO_QHD] || status[MONO_QHD_RECT])
   {
     cv::Mat tmp;
-    cv::flip(color, tmp, 1);
-    if(colorFrame->format == libfreenect2::Frame::BGRX)
-    {
-      cv::cvtColor(tmp, images[COLOR_HD], cv::COLOR_BGRA2BGR);
-    }
-    else
-    {
-      cv::cvtColor(tmp, images[COLOR_HD], cv::COLOR_RGBA2BGR);
-    }
+    cv::flip(cv::Mat(sizeColor, CV_8UC4, frame.data), tmp, 1);
+    cv::cvtColor(tmp, images[COLOR_HD], frame.format == Frame::BGRX ? cv::COLOR_BGRA2BGR : cv::COLOR_RGBA2BGR);
   }
-
-  listenerColor->release(frames);
-  lockColor.unlock();
-
-  processColor(images, status);
-
-  publishImages(images, header, status, frame, pubFrameColor, COLOR_HD, COUNT);
-
-  auto elapsed = std::chrono::steady_clock::now() - now;
-  lockTime.lock();
-  elapsedTimeColor += elapsed;
-  lockTime.unlock();
-}
-
-bool Kinect2Bridge::receiveFrames(libfreenect2::SyncMultiFrameListener *listener, libfreenect2::FrameMap &frames)
-{
-  bool newFrames = false;
-  for(; !newFrames;)
-  {
-#ifdef LIBFREENECT2_THREADING_STDLIB
-    newFrames = listener->waitForNewFrame(frames, 1000);
-#else
-    newFrames = true;
-    listener->waitForNewFrame(frames);
-#endif
-    if(!deviceActive || !running || !rclcpp::ok())
-    {
-      if(newFrames)
-      {
-        listener->release(frames);
-      }
-      return false;
-    }
-  }
-  return newFrames;
 }
 
 std_msgs::msg::Header Kinect2Bridge::createHeader(std::chrono::steady_clock::time_point &last, std::chrono::steady_clock::time_point &other)
 {
   auto timestamp = std::chrono::steady_clock::now();
-  lockSync.lock();
-  if(other == std::chrono::steady_clock::time_point{})
   {
-    last = timestamp;
+    std::lock_guard lock(lockSync);
+    if(other == std::chrono::steady_clock::time_point{})
+    {
+      last = timestamp;
+    }
+    else
+    {
+      timestamp = other;
+      other = std::chrono::steady_clock::time_point{};
+    }
   }
-  else
-  {
-    timestamp = other;
-    other = std::chrono::steady_clock::time_point{};
-  }
-  lockSync.unlock();
 
   std_msgs::msg::Header header;
   header.stamp = kinect2_bridge::TimeUtils::ToRosTimeMsg(timestamp);
   return header;
 }
 
-void Kinect2Bridge::processIrDepth(const cv::Mat &depth, std::vector<cv::Mat> &images, const std::vector<Status> &status)
+Frame::Format Kinect2Bridge::registerColor(const cv::Mat &depth, Frame &registered)
+{
+  std::lock_guard lock(lockRegSD);
+  // The SDK initializes format to Invalid. copyColor installs pixels and
+  // their format together. Return the format of this particular result.
+  if(color.format != Frame::Invalid)
+  {
+    Frame depthFrame(sizeIr.width, sizeIr.height, 4, depth.data); // borrows depth for apply()
+    Frame undistorted(sizeIr.width, sizeIr.height, 4);
+    registration->apply(&color, &depthFrame, &undistorted, &registered);
+  }
+  return color.format;
+}
+
+void Kinect2Bridge::processIrDepth(const cv::Mat &depth, std::vector<cv::Mat> &images, std::vector<Status> &status)
 {
   // COLOR registered to depth
   if(status[COLOR_SD_RECT])
   {
-    cv::Mat tmp;
-    libfreenect2::Frame depthFrame(sizeIr.width, sizeIr.height, 4, depth.data);
-    libfreenect2::Frame undistorted(sizeIr.width, sizeIr.height, 4);
-    libfreenect2::Frame registered(sizeIr.width, sizeIr.height, 4);
-    lockRegSD.lock();
-    registration->apply(&color, &depthFrame, &undistorted, &registered);
-    lockRegSD.unlock();
-    cv::flip(cv::Mat(sizeIr, CV_8UC4, registered.data), tmp, 1);
-    if(color.format == libfreenect2::Frame::BGRX)
-    {
-      cv::cvtColor(tmp, images[COLOR_SD_RECT], cv::COLOR_BGRA2BGR);
-    }
+    Frame registered(sizeIr.width, sizeIr.height, 4);
+    const auto format = registerColor(depth, registered);
+    if(format == Frame::Invalid)
+      status[COLOR_SD_RECT] = UNSUBCRIBED;
     else
     {
-      cv::cvtColor(tmp, images[COLOR_SD_RECT], cv::COLOR_RGBA2BGR);
+      cv::Mat tmp;
+      cv::flip(cv::Mat(sizeIr, CV_8UC4, registered.data), tmp, 1);
+      cv::cvtColor(tmp, images[COLOR_SD_RECT], format == Frame::BGRX ? cv::COLOR_BGRA2BGR : cv::COLOR_RGBA2BGR);
     }
   }
 
@@ -1123,7 +1084,6 @@ void Kinect2Bridge::processIrDepth(const cv::Mat &depth, std::vector<cv::Mat> &i
   {
     double _depthShift = 0.0;
     depth.convertTo(depthShifted, CV_16U, 1, _depthShift);
-    depthShift = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<double>(depthShift));
     cv::flip(depthShifted, depthShifted, 1);
   }
   if(status[DEPTH_SD_RECT])
@@ -1132,17 +1092,13 @@ void Kinect2Bridge::processIrDepth(const cv::Mat &depth, std::vector<cv::Mat> &i
   }
   if(status[DEPTH_QHD])
   {
-    lockRegLowRes.lock();
-    rclcpp::Logger logger{node.get_logger()};
-    depthRegLowRes->registerDepth(logger, depthShifted, images[DEPTH_QHD]);
-    lockRegLowRes.unlock();
+    std::lock_guard lock(lockRegLowRes);
+    registerDepth(*depthRegLowRes, node.get_logger(), depthShifted, sizeLowRes, images[DEPTH_QHD]);
   }
   if(status[DEPTH_HD])
   {
-    lockRegHighRes.lock();
-    rclcpp::Logger logger{node.get_logger()};
-    depthRegHighRes->registerDepth(logger, depthShifted, images[DEPTH_HD]);
-    lockRegHighRes.unlock();
+    std::lock_guard lock(lockRegHighRes);
+    registerDepth(*depthRegHighRes, node.get_logger(), depthShifted, sizeColor, images[DEPTH_HD]);
   }
 }
 
@@ -1181,7 +1137,7 @@ void Kinect2Bridge::processColor(std::vector<cv::Mat> &images, const std::vector
   }
 }
 
-void Kinect2Bridge::publishImages(const std::vector<cv::Mat> &images, const std_msgs::msg::Header &header, const std::vector<Status> &status, const size_t frame, size_t &pubFrame, const size_t begin, const size_t end)
+void Kinect2Bridge::publishImages(const std::vector<cv::Mat> &images, const std_msgs::msg::Header &header, const std::vector<Status> &status, const size_t frame, Stream &stream, const size_t begin, const size_t end)
 {
   std::vector<std::unique_ptr<sensor_msgs::msg::Image>> imageMsgs(COUNT);
   std::vector<std::unique_ptr<sensor_msgs::msg::CompressedImage>> compressedMsgs(COUNT);
@@ -1242,11 +1198,14 @@ void Kinect2Bridge::publishImages(const std::vector<cv::Mat> &images, const std_
     }
   }
 
-  while(frame != pubFrame)
   {
-    std::this_thread::sleep_for(100us);
+    std::unique_lock lock(stateMutex);
+    publicationChanged.wait(lock, [&] { return session != Session::Running || frame == stream.published; });
+    if(session != Session::Running)
+      return;
   }
-  lockPub.lock();
+  // Only the worker holding this sequence can publish for this stream.
+  // Its successor stays asleep until the entire batch succeeds or we stop.
   for(size_t i = begin; i < end; ++i)
   {
     switch(status[i])
@@ -1285,8 +1244,11 @@ void Kinect2Bridge::publishImages(const std::vector<cv::Mat> &images, const std_
     }
   }
 
-  ++pubFrame;
-  lockPub.unlock();
+  {
+    std::lock_guard lock(stateMutex);
+    ++stream.published;
+  }
+  publicationChanged.notify_all();
 }
 
 void Kinect2Bridge::createImage(const cv::Mat &image, const std_msgs::msg::Header &header, const Image type, sensor_msgs::msg::Image &msgImage) const
@@ -1334,6 +1296,7 @@ void Kinect2Bridge::createImage(const cv::Mat &image, const std_msgs::msg::Heade
 void Kinect2Bridge::createCompressed(const cv::Mat &image, const std_msgs::msg::Header &header, const Image type, sensor_msgs::msg::CompressedImage &msgImage) const
 {
   msgImage.header = header;
+  bool encoded = false;
 
   switch(type)
   {
@@ -1344,7 +1307,7 @@ void Kinect2Bridge::createCompressed(const cv::Mat &image, const std_msgs::msg::
   case DEPTH_HD:
   case DEPTH_QHD:
     msgImage.format = compression16BitString;
-    cv::imencode(compression16BitExt, image, msgImage.data, compressionParams);
+    encoded = cv::imencode(compression16BitExt, image, msgImage.data, compressionParams);
     break;
   case COLOR_SD_RECT:
   case COLOR_HD:
@@ -1352,18 +1315,20 @@ void Kinect2Bridge::createCompressed(const cv::Mat &image, const std_msgs::msg::
   case COLOR_QHD:
   case COLOR_QHD_RECT:
     msgImage.format = std::string(sensor_msgs::image_encodings::BGR8) + "; jpeg compressed bgr8";
-    cv::imencode(".jpg", image, msgImage.data, compressionParams);
+    encoded = cv::imencode(".jpg", image, msgImage.data, compressionParams);
     break;
   case MONO_HD:
   case MONO_HD_RECT:
   case MONO_QHD:
   case MONO_QHD_RECT:
     msgImage.format = std::string(sensor_msgs::image_encodings::TYPE_8UC1) + "; jpeg compressed ";
-    cv::imencode(".jpg", image, msgImage.data, compressionParams);
+    encoded = cv::imencode(".jpg", image, msgImage.data, compressionParams);
     break;
   case COUNT:
     return;
   }
+  if(!encoded)
+    throw std::runtime_error("Could not encode Kinect image");
 }
 
 void Kinect2Bridge::publishStaticTF()
