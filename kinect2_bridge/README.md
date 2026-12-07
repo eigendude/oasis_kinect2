@@ -62,6 +62,30 @@ remap its derived `camera_info` to the corresponding `depth_camera_info`.
 Scope those remaps to the subscriber that needs them. A node consuming
 multiple geometries can subscribe to each metadata topic explicitly.
 
+## Sensor-native HD color
+
+Set the startup parameter `publish_native_color:=true` to advertise
+`hd_native/image_color` and `hd_native/camera_info`. This option requires
+libfreenect2's color packet listener and image_transport's JPEG suppliers.
+The default is false.
+
+The native image uses the Kinect JPEG's original 1920×1080 pixel order.
+Its leftmost column corresponds to the rightmost column of `hd/image_color`.
+The compressed JPEG transport forwards the original bytes, including the
+camera's quantization tables. The JPEG quality setting applies only when a
+plugin encodes pixels. Native raw subscribers receive unmirrored `bgr8`.
+Raw, PNG, and legacy color views of one acquisition share one SDK decode.
+During subscription or transport-format changes, a reader begins receiving
+its representation when acquisition has seen its demand.
+
+The native CameraInfo describes the factory color model that libfreenect2
+uses to index the unflipped color buffer. It uses the sensor's RGB focal
+lengths and principal point, and reports the SDK model's zero distortion.
+The image and calibration share the `<prefix>_rgb_native_optical_frame`
+identifier and the legacy color acquisition stamp. A calibration recorded
+on the mirrored bridge image stays associated with the mirrored outputs.
+No rigid transform between the two pixel orientations is assumed.
+
 ## Hardware verification
 
 A live Kinect v2 test received frames from all 16 topics individually

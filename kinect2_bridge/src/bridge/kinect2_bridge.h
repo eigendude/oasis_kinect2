@@ -10,6 +10,8 @@
  */
 #pragma once
 
+#include "native_color.h"
+
 #include <image_transport/publisher.hpp>
 #include <libfreenect2/frame_listener_impl.h>
 #include <libfreenect2/libfreenect2.hpp>
@@ -152,7 +154,7 @@ private:
   libfreenect2::Frame::Format registerColor(const cv::Mat &depth, libfreenect2::Frame &registered);
   void processIrDepth(const cv::Mat &depth, std::vector<cv::Mat> &images, std::vector<bool> &status);
   void processColor(std::vector<cv::Mat> &images, const std::vector<bool> &status);
-  void publishImages(const std::vector<cv::Mat> &images, const std_msgs::msg::Header &header, const std::vector<bool> &status, const size_t frame, Stream &stream, const size_t begin, const size_t end);
+  void publishImages(const std::vector<cv::Mat> &images, const std_msgs::msg::Header &header, const std::vector<bool> &status, const size_t frame, Stream &stream, const size_t begin, const size_t end, NativeColorSample native = {});
   void createImage(const cv::Mat &image, const std_msgs::msg::Header &header, const Image type, sensor_msgs::msg::Image &msgImage) const;
   void publishStaticTF();
   static void setThreadName(const std::string &name);
@@ -201,6 +203,9 @@ private:
 
   libfreenect2::Freenect2 freenect2;
   Stream colorStream, depthStream;
+#ifdef KINECT_NATIVE_JPEG
+  std::unique_ptr<NativeColor> nativeColor;
+#endif
   std::unique_ptr<libfreenect2::Freenect2Device> device;
   bool deviceActive = false; // callback gate
   std::unique_ptr<libfreenect2::Registration> registration;

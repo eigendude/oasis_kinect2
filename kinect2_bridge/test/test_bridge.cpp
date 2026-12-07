@@ -4,6 +4,8 @@
 #include "fake_device.h"
 
 #include <gtest/gtest.h>
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 #include <image_transport/image_transport.hpp>
 #include <kinect2_registration/kinect2_registration.h>
 #include <rclcpp/rclcpp.hpp>
@@ -156,11 +158,12 @@ protected:
   std::shared_ptr<rclcpp::Node> node;
   std::unique_ptr<Kinect2BridgeTestDriver> bridge;
 
-  void makeBridge(int workers = 1)
+  void makeBridge(int workers = 1, bool nativeColor = false)
   {
     node.reset(); // finish unregistering the previous fixture node before reusing its name
     auto options = rclcpp::NodeOptions().append_parameter_override("worker_threads", workers)
-                                       .append_parameter_override("publish_tf", true);
+                                       .append_parameter_override("publish_tf", true)
+                                       .append_parameter_override("publish_native_color", nativeColor);
 #ifdef DEPTH_REG_CPU
     options.append_parameter_override("reg_method", "cpu");
 #endif
@@ -387,7 +390,9 @@ bool takeSample(const std::shared_ptr<rclcpp::Subscription<Message>> &subscripti
   rclcpp::WaitSet wait;
   wait.add_subscription(subscription);
   rclcpp::MessageInfo info;
-  return wait.wait(4s).kind() == rclcpp::WaitResultKind::Ready && subscription->take(message, info);
+  const bool ready = wait.wait(4s).kind() == rclcpp::WaitResultKind::Ready;
+  wait.remove_subscription(subscription);
+  return ready && subscription->take(message, info);
 }
 
 void checkLayout(const Image &message, uint32_t width, uint32_t height, const char *encoding,
@@ -402,6 +407,151 @@ void checkLayout(const Image &message, uint32_t width, uint32_t height, const ch
   EXPECT_EQ(frame, message.header.frame_id);
   EXPECT_GT(rclcpp::Time(message.header.stamp).nanoseconds(), 0);
 }
+
+#ifdef KINECT_NATIVE_JPEG
+TEST_F(BridgeTest, NativeInputReturnsDecodedFramesBeforeClosingTheirPool)
+{
+  makeBridge(2, true);
+  ASSERT_TRUE(bridge->start());
+  auto *packets = dynamic_cast<libfreenect2::ColorPacketListener *>(hardware.colorListener);
+  ASSERT_NE(nullptr, packets);
+  auto jpeg = subscribe<sensor_msgs::msg::CompressedImage>("hd_native/image_color/compressed");
+  auto raw = subscribe<Image>("hd_native/image_color");
+  ASSERT_TRUE(waitUntil([&] { fire(bridge->statusTimer()); return hardware.color; }));
+
+  std::atomic<int> released{0};
+  std::vector<uint8_t> source;
+  ASSERT_TRUE(cv::imencode(".jpg", cv::Mat(1080, 1920, CV_8UC3, cv::Scalar(3, 6, 9)), source));
+  auto submit = [&](uint32_t sequence, bool deliverDecoded) {
+    const libfreenect2::ColorPacketView packet{
+        source.data(), source.size(), sequence * 267u, sequence, 1, 1, 1};
+    EXPECT_TRUE(packets->onColorPacket(packet));
+    if(deliverDecoded)
+    {
+      auto pixels = std::make_unique<TestFrame>(Frame::Color, [&] { ++released; });
+      pixels->timestamp = packet.timestamp;
+      pixels->sequence = sequence;
+      // A busy SDK listener may decline ownership of this new capture.
+      if(hardware.colorListener->onNewFrame(Frame::Color, pixels.get()))
+        pixels.release();
+    }
+  };
+  submit(1, false); // decoder failure with no callback
+  submit(2, true);
+  submit(3, true);
+  hardware.onDestroy = [&] { EXPECT_EQ(2, released.load()); };
+  bridge->stop();
+  EXPECT_EQ(2, released.load());
+  hardware.onDestroy = {};
+}
+
+TEST_F(BridgeTest, NativeJpegPreservesCaptureThroughSubscriberChanges)
+{
+  using Jpeg = sensor_msgs::msg::CompressedImage;
+  makeBridge(2, true);
+  useCalibrationFixture(); // custom mirrored calibration must not leak into the native camera
+  ASSERT_TRUE(bridge->start());
+  auto *packets = dynamic_cast<libfreenect2::ColorPacketListener *>(hardware.colorListener);
+  ASSERT_NE(nullptr, packets);
+  auto metadata = subscribe<Info>("hd_native/camera_info");
+  auto jpeg = subscribe<Jpeg>("hd_native/image_color/compressed");
+  ASSERT_TRUE(waitUntil([&] { fire(bridge->statusTimer()); return hardware.color; }));
+
+  cv::Mat camera(1080, 1920, CV_8UC3, cv::Scalar(2, 10, 80));
+  camera.colRange(960, 1920).setTo(cv::Scalar(170, 30, 4));
+  std::vector<uint8_t> source;
+  ASSERT_TRUE(cv::imencode(".jpg", camera, source));
+  // A legal comment is removed by an encoder, even if colors compare equal.
+  source.insert(source.begin() + 2, {0xff, 0xfe, 0, 4, 'i', 'd'});
+  uint32_t sequence = 0;
+  size_t decodes = 0;
+  auto capture = [&](bool decode) {
+    ++sequence;
+    fire(bridge->statusTimer());
+    fire(bridge->frameTimer());
+    auto wire = source;
+    const libfreenect2::ColorPacketView packet{
+        wire.data(), wire.size(), sequence * 267u, sequence, 1, 1, 1};
+    const bool requested = packets->onColorPacket(packet);
+    EXPECT_EQ(decode, requested);
+    if(requested)
+    {
+      ++decodes;
+      auto pixels = std::make_unique<TestFrame>(Frame::Color, nullptr);
+      pixels->timestamp = packet.timestamp;
+      pixels->sequence = packet.sequence;
+      cv::Mat sdk(1080, 1920, CV_8UC4, pixels->data);
+      cv::cvtColor(cv::imdecode(wire, cv::IMREAD_COLOR), sdk, cv::COLOR_BGR2BGRA);
+      deliver(*hardware.colorListener, Frame::Color, std::move(pixels));
+    }
+    std::fill(wire.begin(), wire.end(), 0); // packet pool is free to overwrite it immediately
+    ASSERT_TRUE(bridge->waitPublished(true, sequence));
+  };
+  auto checkJpeg = [&](const Info &info) {
+    Jpeg encoded;
+    ASSERT_TRUE(takeSample(jpeg, encoded));
+    EXPECT_EQ(info.header, encoded.header);
+    EXPECT_EQ("bgr8; jpeg compressed bgr8", encoded.format);
+    ASSERT_EQ(source.size(), encoded.data.size());
+    EXPECT_EQ(0, std::memcmp(source.data(), encoded.data.data(), source.size()));
+  };
+
+  capture(false);
+  Info info;
+  ASSERT_TRUE(takeSample(metadata, info));
+  checkJpeg(info);
+  EXPECT_EQ("kinect2_rgb_native_optical_frame", info.header.frame_id);
+  EXPECT_EQ(1920u, info.width);
+  EXPECT_EQ(1080u, info.height);
+  EXPECT_EQ((std::array<double, 9>{1000, 0, 960, 0, 1000, 540, 0, 0, 1}), info.k);
+  EXPECT_EQ(std::vector<double>(5, 0.0), info.d);
+
+  auto raw = subscribe<Image>("hd_native/image_color");
+  auto legacy = subscribe<Image>("hd/image_color");
+  ASSERT_TRUE(waitUntil([&] { return raw->get_publisher_count() && legacy->get_publisher_count(); }));
+  capture(true);
+  ASSERT_TRUE(takeSample(metadata, info));
+  checkJpeg(info);
+  Image native, mirrored;
+  ASSERT_TRUE(takeSample(raw, native));
+  ASSERT_TRUE(takeSample(legacy, mirrored));
+  checkLayout(native, 1920, 1080, "bgr8", 3, "kinect2_rgb_native_optical_frame");
+  EXPECT_EQ(info.header, native.header);
+  EXPECT_EQ(native.header.stamp, mirrored.header.stamp);
+  cv::Mat nativePixels(1080, 1920, CV_8UC3, native.data.data());
+  cv::Mat mirroredPixels(1080, 1920, CV_8UC3, mirrored.data.data());
+  cv::Mat unmirrored;
+  cv::flip(mirroredPixels, unmirrored, 1);
+  EXPECT_EQ(0, cv::norm(nativePixels, unmirrored, cv::NORM_INF));
+  EXPECT_EQ(0, cv::norm(nativePixels, cv::imdecode(source, cv::IMREAD_COLOR), cv::NORM_INF));
+
+  raw.reset();
+  capture(true); // a legacy raw reader also shares the native packet's decode
+  ASSERT_TRUE(takeSample(legacy, mirrored));
+  ASSERT_TRUE(takeSample(metadata, info));
+  checkJpeg(info);
+  EXPECT_EQ(info.header.stamp, mirrored.header.stamp);
+
+  jpeg.reset();
+  legacy.reset();
+  raw = subscribe<Image>("hd_native/image_color");
+  ASSERT_TRUE(waitUntil([&] { return raw->get_publisher_count() != 0; }));
+  capture(true);
+  ASSERT_TRUE(takeSample(raw, native));
+  ASSERT_TRUE(takeSample(metadata, info));
+  EXPECT_EQ(info.header, native.header);
+  raw.reset();
+  jpeg = subscribe<Jpeg>("hd_native/image_color/compressed");
+  ASSERT_TRUE(waitUntil([&] { return jpeg->get_publisher_count() != 0; }));
+  capture(false);
+  ASSERT_TRUE(takeSample(metadata, info));
+  checkJpeg(info);
+  jpeg.reset();
+  capture(false); // metadata can advance with no JPEG allocation or decoder
+  ASSERT_TRUE(takeSample(metadata, info));
+  EXPECT_EQ(3u, decodes);
+}
+#endif
 
 TEST_F(BridgeTest, TransportOnlySubscribersReconnectAndPreserveDepthAndInfrared)
 {

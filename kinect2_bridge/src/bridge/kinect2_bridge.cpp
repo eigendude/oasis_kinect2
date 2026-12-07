@@ -142,6 +142,9 @@ Kinect2Bridge::Kinect2Bridge(rclcpp::Node& node)
   this->node.declare_parameter<int>("queue_size", 2);
   this->node.declare_parameter<bool>("bilateral_filter", true);
   this->node.declare_parameter<bool>("edge_aware_filter", true);
+  rcl_interfaces::msg::ParameterDescriptor startup;
+  startup.read_only = true;
+  this->node.declare_parameter<bool>("publish_native_color", false, startup);
   this->node.declare_parameter<bool>("publish_tf", false);
   this->node.declare_parameter<std::string>("base_name_tf", K2_DEFAULT_NS);
   this->node.declare_parameter<int>("worker_threads", 4);
@@ -277,6 +280,9 @@ void Kinect2Bridge::cleanup()
   }
 #ifdef KINECT_IMAGE_OPENCL
   gpu.reset();
+#endif
+#ifdef KINECT_NATIVE_JPEG
+  nativeColor.reset();
 #endif
   registration.reset();
   depthRegLowRes.reset();
@@ -633,6 +639,18 @@ void Kinect2Bridge::initTopics(const int32_t queueSize, const std::string &base_
   // Each acquisition has one metadata publisher per output geometry. RGB
   // and registered depth share optical coordinates but acquire independently.
   using Info = sensor_msgs::msg::CameraInfo;
+#ifdef KINECT_NATIVE_JPEG
+  if(nativeColor)
+  {
+    const auto topic = base_name + "/hd_native/image_color";
+    const auto codecParameter = configureTransport(topic, COLOR_HD);
+    const auto formatParameter = codecParameter.empty() ? std::string() :
+        codecParameter.substr(0, codecParameter.rfind('.') + 1) + "format";
+    nativeColor->advertise(topic, qos, formatParameter, baseNameTF + "_rgb_native_optical_frame", colorParams);
+    if(!codecParameter.empty() && !node.has_parameter(codecParameter))
+      throw std::runtime_error("Native color requires a compatible compressed image transport");
+  }
+#endif
   infoHDPub = node.create_publisher<Info>(base_name + K2_TOPIC_HD + K2_TOPIC_INFO, qos, options);
   infoQHDPub = node.create_publisher<Info>(base_name + K2_TOPIC_QHD + K2_TOPIC_INFO, qos, options);
   infoIRPub = node.create_publisher<Info>(base_name + K2_TOPIC_SD + K2_TOPIC_INFO, qos, options);
@@ -714,7 +732,17 @@ bool Kinect2Bridge::initDevice(const std::string &sensor)
 {
   colorStream.listener = std::make_unique<libfreenect2::SyncMultiFrameListener>(Frame::Color);
   depthStream.listener = std::make_unique<libfreenect2::SyncMultiFrameListener>(Frame::Ir | Frame::Depth);
-  device->setColorFrameListener(&colorStream);
+  if(node.get_parameter("publish_native_color").as_bool())
+  {
+#ifdef KINECT_NATIVE_JPEG
+    nativeColor = std::make_unique<NativeColor>(node, colorStream);
+    device->setColorFrameListener(nativeColor.get());
+#else
+    throw std::runtime_error("Native color requires the libfreenect2 packet listener and image_transport JPEG suppliers");
+#endif
+  }
+  else
+    device->setColorFrameListener(&colorStream);
   device->setIrAndDepthFrameListener(&depthStream);
 
   OUT_INFO(node.get_logger(), "starting kinect2");
@@ -977,6 +1005,14 @@ void Kinect2Bridge::updateStatus(bool &isSubscribedColor, bool &isSubscribedDept
     if(requested && i >= COLOR_SD_RECT)
       isSubscribedColor = true;
   }
+#ifdef KINECT_NATIVE_JPEG
+  if(nativeColor)
+  {
+    const bool legacyPixels = std::find(status.begin() + COLOR_SD_RECT, status.end(), true) != status.end();
+    const bool nativeDemand = nativeColor->updateDemand(legacyPixels, isSubscribedColor && !legacyPixels);
+    isSubscribedColor |= nativeDemand;
+  }
+#endif
 }
 
 void Kinect2Bridge::main()
@@ -1040,6 +1076,7 @@ bool Kinect2Bridge::receive(Stream &stream)
   std_msgs::msg::Header header;
   std::vector<cv::Mat> images(COUNT);
   cv::Mat depth;
+  NativeColorSample native;
 #ifdef KINECT_IMAGE_OPENCL
   GpuFrame gpuFrame;
 #endif
@@ -1049,6 +1086,15 @@ bool Kinect2Bridge::receive(Stream &stream)
     // Host ROS time when the SDK frame set is acquired. Derivatives inherit
     // this stamp; independent RGB and depth acquisitions are never paired here.
     header.stamp = node.now();
+#ifdef KINECT_NATIVE_JPEG
+    // A newly connected legacy reader can see a capture for which the SDK
+    // already skipped decode. Only publish representations from this capture.
+    const bool encodedOnly = isColor && nativeColor &&
+        !NativeColor::acquire(*acquired.frames.at(Frame::Color), native);
+    if(encodedOnly)
+      std::fill(requested.begin() + COLOR_SD_RECT, requested.end(), false);
+    else
+#endif
 #ifdef KINECT_IMAGE_OPENCL
     if(gpu)
       acquireGpu(acquired.frames, isColor, requested, gpuFrame);
@@ -1072,7 +1118,7 @@ bool Kinect2Bridge::receive(Stream &stream)
   else
     processIrDepth(depth, images, requested);
 
-  publishImages(images, header, requested, frame, stream, isColor ? COLOR_HD : IR_SD, isColor ? COUNT : COLOR_HD);
+  publishImages(images, header, requested, frame, stream, isColor ? COLOR_HD : IR_SD, isColor ? COUNT : COLOR_HD, std::move(native));
   return true;
 }
 
@@ -1301,7 +1347,7 @@ void Kinect2Bridge::processColor(std::vector<cv::Mat> &images, const std::vector
   }
 }
 
-void Kinect2Bridge::publishImages(const std::vector<cv::Mat> &images, const std_msgs::msg::Header &header, const std::vector<bool> &status, const size_t frame, Stream &stream, const size_t begin, const size_t end)
+void Kinect2Bridge::publishImages(const std::vector<cv::Mat> &images, const std_msgs::msg::Header &header, const std::vector<bool> &status, const size_t frame, Stream &stream, const size_t begin, const size_t end, NativeColorSample native)
 {
   std::vector<sensor_msgs::msg::Image::UniquePtr> imageMsgs(COUNT);
   auto irHeader = header;
@@ -1350,6 +1396,10 @@ void Kinect2Bridge::publishImages(const std::vector<cv::Mat> &images, const std_
   }
   else
   {
+#ifdef KINECT_NATIVE_JPEG
+    if(nativeColor)
+      nativeColor->publish(native, rgbHeader);
+#endif
     publishInfo(infoHDPub, infoHD, rgbHeader);
     publishInfo(infoQHDPub, infoQHD, rgbHeader);
   }

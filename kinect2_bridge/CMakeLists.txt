@@ -52,6 +52,7 @@ find_package(TurboJPEG REQUIRED) # TODO: This should come from libfreenect2
 
 set(KINECT2_BRIDGE_SOURCES
   src/bridge/kinect2_bridge.cpp
+  src/bridge/native_color.cpp
 )
 
 set(KINECT2_DOWNSCALER_SOURCES
