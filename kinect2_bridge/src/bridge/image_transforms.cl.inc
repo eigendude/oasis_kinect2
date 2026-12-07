@@ -18,7 +18,9 @@ kernel void color_view(global const uchar4 *src, int w, int h, int rgbx,
   int x = get_global_id(0), y = get_global_id(1);
   int index = y * get_global_size(0) + x;
   uint3 p;
-  if(mode == 0)
+  if(mode == 4) // sensor-native output bypasses the legacy horizontal reflection
+    p = pixel(src,w-1-x,y,w,h,rgbx);
+  else if(mode == 0)
     p = pixel(src,x,y,w,h,rgbx);
   else if(mode == 1)
   {

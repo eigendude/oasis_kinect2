@@ -118,9 +118,9 @@ private:
   struct GpuFrame;
   std::unique_ptr<GpuState> gpu;
   void acquireGpu(const libfreenect2::FrameMap &frames, bool isColor,
-                  const std::vector<bool> &requested, GpuFrame &input);
+                  const std::vector<bool> &requested, GpuFrame &input, NativeColorSample &native);
   void processGpu(const GpuFrame &input, bool isColor, std::vector<bool> &requested,
-                  std::vector<cv::Mat> &images);
+                  std::vector<cv::Mat> &images, NativeColorSample &native);
 #endif
   void processRegisteredDepth(const cv::Mat &mirrored, const std::vector<bool> &requested,
                                  std::vector<cv::Mat> &images);
@@ -207,6 +207,7 @@ private:
   std::unique_ptr<NativeColor> nativeColor;
 #endif
   std::unique_ptr<libfreenect2::Freenect2Device> device;
+  libfreenect2::PacketPipeline *packetPipeline = nullptr; // borrowed until device destruction
   bool deviceActive = false; // callback gate
   std::unique_ptr<libfreenect2::Registration> registration;
   libfreenect2::Freenect2Device::ColorCameraParams colorParams;

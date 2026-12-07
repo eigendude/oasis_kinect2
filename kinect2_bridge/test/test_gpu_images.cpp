@@ -59,6 +59,12 @@ TEST(OpenCLKinectImages, MatchesOpenCVColorGeometryMonoAndNumericDepth)
   {
     cv::Mat bgr;
     cv::cvtColor(mirrored, bgr, rgbx ? cv::COLOR_RGBA2BGR : cv::COLOR_BGRA2BGR);
+    cv::Mat nativeReference, nativeStorage(hd, CV_8UC3);
+    cv::cvtColor(sdk, nativeReference, rgbx ? cv::COLOR_RGBA2BGR : cv::COLOR_BGRA2BGR);
+    const auto *backing = nativeStorage.data;
+    gpu.color(queue, input, rgbx, hd, View::SensorNative, &nativeStorage, nullptr);
+    EXPECT_EQ(backing, nativeStorage.data);
+    EXPECT_EQ(0, cv::norm(nativeReference, nativeStorage, cv::NORM_INF));
     std::array<cv::Mat, 4> expected;
     expected[0] = bgr;
     cv::resize(bgr, expected[1], qhd, 0, 0, cv::INTER_AREA);

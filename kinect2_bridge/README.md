@@ -137,9 +137,17 @@ calibration maps, convert IR and depth to 16-bit samples, and register the
 latest color into depth geometry using the factory projection and occlusion
 filter. Metadata-only demand skips image uploads and kernel launches.
 
-The decoder returns host frames. The bridge uploads the requested SDK input
-once per acquisition and reads requested outputs into frame-owned host memory
-for ROS publication. HD/QHD depth registration uses a separate backend, so
+On an Intel VA display that matches the selected OpenCL device, the JPEG
+decoder can produce a frame-owned ARGB VPP surface. The bridge imports its
+bounded surface slots through Intel VA media sharing. It copies packed
+BGRA bytes into an independent device buffer and waits for release before
+returning the slot. Color transforms read this buffer and download their
+requested outputs. The native raw output reads directly into its ROS
+message. JPEG-only demand skips the decoder and the surface path.
+
+The host BGRX path remains available when surface output or import fails.
+It uploads the requested host input once per acquisition. A failed release
+quarantines the affected slot and stops the bridge. HD/QHD depth registration uses a separate backend, so
 its input makes one intermediate readback of mirrored millimetres. The RGB
 and IR/depth streams each keep an in-order command queue. The first
 completed RGB, scalar and SD registered-color readbacks are logged.

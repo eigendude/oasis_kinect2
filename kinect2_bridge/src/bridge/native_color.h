@@ -37,6 +37,7 @@ public:
   bool updateDemand(bool legacyPixels, bool legacyInfo);
   bool onColorPacket(const libfreenect2::ColorPacketView &packet) override;
   bool onNewFrame(libfreenect2::Frame::Type type, libfreenect2::Frame *frame) override;
+  static libfreenect2::Frame &source(libfreenect2::Frame &frame);
   static bool acquire(libfreenect2::Frame &frame, NativeColorSample &sample);
   void publish(NativeColorSample &sample, std_msgs::msg::Header header);
 

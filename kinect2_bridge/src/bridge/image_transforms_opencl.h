@@ -7,11 +7,14 @@
 class ImageTransformsOpenCL
 {
 public:
-  enum class View { Native, HalfArea, RectifiedHD, RectifiedQHD };
+  enum class View { Native, HalfArea, RectifiedHD, RectifiedQHD, SensorNative };
 
   ImageTransformsOpenCL(int deviceIndex, const cv::Mat &hdXY, const cv::Mat &hdFrac,
                         const cv::Mat &qhdXY, const cv::Mat &qhdFrac,
                         const cv::Mat &irXY, const cv::Mat &irFrac);
+  ImageTransformsOpenCL(const cl::Device &device, const cl::Context &context,
+                        const cv::Mat &hdXY, const cv::Mat &hdFrac, const cv::Mat &qhdXY,
+                        const cv::Mat &qhdFrac, const cv::Mat &irXY, const cv::Mat &irFrac);
   static cl::Device selectGpu(int deviceIndex);
   cl::Buffer upload(const cv::Mat &input) const;
   cl::CommandQueue makeQueue() const;

@@ -73,11 +73,22 @@ cl::Device ImageTransformsOpenCL::selectGpu(int deviceIndex)
 ImageTransformsOpenCL::ImageTransformsOpenCL(int deviceIndex, const cv::Mat &hdXY, const cv::Mat &hdFrac,
                                              const cv::Mat &qhdXY, const cv::Mat &qhdFrac,
                                              const cv::Mat &irXY, const cv::Mat &irFrac)
-  : device_(selectGpu(deviceIndex))
+  : ImageTransformsOpenCL(selectGpu(deviceIndex), {}, hdXY, hdFrac, qhdXY, qhdFrac, irXY, irFrac)
+{
+}
+
+ImageTransformsOpenCL::ImageTransformsOpenCL(const cl::Device &device, const cl::Context &context,
+                                             const cv::Mat &hdXY, const cv::Mat &hdFrac,
+                                             const cv::Mat &qhdXY, const cv::Mat &qhdFrac,
+                                             const cv::Mat &irXY, const cv::Mat &irFrac)
+  : device_(device), context_(context)
 {
   cl_int error;
-  context_ = cl::Context(device_, nullptr, nullptr, nullptr, &error);
-  checkCl(error, "create Kinect image GPU context");
+  if(!context_())
+  {
+    context_ = cl::Context(device_, nullptr, nullptr, nullptr, &error);
+    checkCl(error, "create Kinect image GPU context");
+  }
   program_ = cl::Program(context_, std::string(source), false, &error);
   checkCl(error, "create Kinect image GPU program");
   error = program_.build({device_}, "-cl-std=CL1.2");
@@ -144,7 +155,7 @@ void ImageTransformsOpenCL::color(const cl::CommandQueue &queue, const cl::Buffe
   cv::Size size = sourceSize;
   if(view == View::HalfArea)
     size = {sourceSize.width/2, sourceSize.height/2};
-  else if(view != View::Native)
+  else if(view == View::RectifiedHD || view == View::RectifiedQHD)
     size = map.size;
   auto pixels = output(context_, bgr, size, CV_8UC3);
   auto gray = output(context_, mono, size, CV_8UC1);

@@ -143,6 +143,12 @@ bool NativeColor::onNewFrame(Frame::Type type, Frame *frame)
   return false;
 }
 
+Frame &NativeColor::source(Frame &frame)
+{
+  auto *capture = dynamic_cast<Capture *>(&frame);
+  return capture && capture->owner ? *capture->owner : frame;
+}
+
 bool NativeColor::acquire(Frame &frame, NativeColorSample &sample)
 {
   auto *capture = dynamic_cast<Capture *>(&frame);
@@ -151,7 +157,7 @@ bool NativeColor::acquire(Frame &frame, NativeColorSample &sample)
   sample.jpeg = std::move(capture->jpeg);
   if (!capture->owner)
     return false;
-  if (capture->nativePixels && frame.status == 0 && frame.data && frame.width == 1920 &&
+  if (capture->nativePixels && frame.status == 0 && frame.width == 1920 &&
       frame.height == 1080 && frame.bytes_per_pixel == 4 &&
       (frame.format == Frame::BGRX || frame.format == Frame::RGBX))
   {
@@ -162,6 +168,9 @@ bool NativeColor::acquire(Frame &frame, NativeColorSample &sample)
     raw.encoding = "bgr8";
     raw.step = 3 * raw.width;
     raw.data.resize(raw.step * raw.height);
+    // GPU-backed frames fill this same message from the final packing kernel.
+    if (!frame.data)
+      return true;
     cv::Mat output(raw.height, raw.width, CV_8UC3, raw.data.data());
     cv::cvtColor(cv::Mat(raw.height, raw.width, CV_8UC4, frame.data), output,
                  frame.format == Frame::BGRX ? cv::COLOR_BGRA2BGR : cv::COLOR_RGBA2BGR);

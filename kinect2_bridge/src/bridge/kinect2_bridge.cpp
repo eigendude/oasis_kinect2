@@ -15,6 +15,9 @@
 #ifdef KINECT_IMAGE_OPENCL
 #include "color_registration_opencl.h"
 #include "image_transforms_opencl.h"
+#ifdef KINECT_VA_SHARING
+#include "va_color_opencl.h"
+#endif
 #endif
 
 #include <cv_bridge/cv_bridge.hpp>
@@ -68,14 +71,15 @@ struct AcquiredFrames
   }
 };
 
-const Frame &checkedFrame(const libfreenect2::FrameMap &frames, Frame::Type type, const cv::Size &size)
+const Frame &checkedFrame(const libfreenect2::FrameMap &frames, Frame::Type type, const cv::Size &size,
+                          bool onDevice = false)
 {
   const auto *frame = frames.at(type);
   if(!frame || frame->status != 0)
     throw std::runtime_error(type == Frame::Color ? "RGB packet processor failure" : "IR/depth packet processor failure");
   const bool validFormat = type == Frame::Color ? frame->format == Frame::BGRX || frame->format == Frame::RGBX
                                                  : frame->format == Frame::Float;
-  if(!validFormat || !frame->data || frame->bytes_per_pixel != 4 ||
+  if(!validFormat || (!frame->data && !onDevice) || frame->bytes_per_pixel != 4 ||
      frame->width != static_cast<size_t>(size.width) || frame->height != static_cast<size_t>(size.height))
     throw std::runtime_error("Invalid Kinect frame format or dimensions");
   return *frame;
@@ -98,21 +102,62 @@ struct Kinect2Bridge::GpuFrame
 {
   cl::Buffer color, ir, depth;
   bool rgbx = false;
+  bool packNative = false;
 };
 
 struct Kinect2Bridge::GpuState
 {
+#ifdef KINECT_VA_COLOR
+  static std::unique_ptr<VaColorOpenCL> matchColor(Kinect2Bridge &bridge, const cl::Device &device)
+  {
+    if(!bridge.packetPipeline)
+      return {};
+    const auto display = libfreenect2::getVaapiDisplay(*bridge.packetPipeline);
+    if(!display)
+      return {};
+    try
+    {
+      return std::make_unique<VaColorOpenCL>(display, device);
+    }
+    catch(const std::exception &error)
+    {
+      RCLCPP_WARN(bridge.node.get_logger(), "Kinect VA sharing unavailable: %s", error.what());
+      return {};
+    }
+  }
+  std::unique_ptr<VaColorOpenCL> vaColor;
+#endif
   GpuState(Kinect2Bridge &bridge, int deviceIndex)
-    : transforms(deviceIndex, bridge.map1Color, bridge.map2Color, bridge.map1LowRes,
+    : GpuState(bridge, ImageTransformsOpenCL::selectGpu(deviceIndex)) {}
+
+  GpuState(Kinect2Bridge &bridge, const cl::Device &device)
+    :
+#ifdef KINECT_VA_COLOR
+      vaColor(matchColor(bridge, device)),
+      transforms(device, vaColor ? vaColor->context() : cl::Context(),
+#else
+      transforms(device, {},
+#endif
+                 bridge.map1Color, bridge.map2Color, bridge.map1LowRes,
                  bridge.map2LowRes, bridge.map1Ir, bridge.map2Ir),
       registration(transforms.context(), transforms.device(), *bridge.registration,
                    bridge.irParams, bridge.colorParams),
-      colorQueue(transforms.makeQueue()), depthQueue(transforms.makeQueue()) {}
+      colorQueue(transforms.makeQueue()), depthQueue(transforms.makeQueue())
+  {
+#ifdef KINECT_VA_COLOR
+    if(vaColor && !libfreenect2::setVaapiSurfaceOutput(*bridge.packetPipeline, true))
+    {
+      vaColor.reset();
+      RCLCPP_WARN(bridge.node.get_logger(), "Kinect VA surfaces unavailable; using host BGRX");
+    }
+#endif
+  }
 
   ImageTransformsOpenCL transforms;
   ColorRegistrationOpenCL registration;
   cl::CommandQueue colorQueue, depthQueue;
   cl::Buffer cachedColor; // lockRegSD, paired with color.format
+  std::atomic<bool> loggedSurface{false}, loggedSurfaceFallback{false};
   std::atomic<bool> loggedColor{false}, loggedScalar{false}, loggedRegisteredColor{false};
 };
 #endif
@@ -256,6 +301,11 @@ void Kinect2Bridge::cleanup()
   // before the SDK destroys the allocator those frames return to.
   colorStream.stopInput();
   depthStream.stopInput();
+#ifdef KINECT_IMAGE_OPENCL
+  // No worker or queued SDK frame remains. Release a VA-sharing context
+  // while its decoder-owned VADisplay is still valid.
+  gpu.reset();
+#endif
   if(device)
   {
     try
@@ -277,10 +327,8 @@ void Kinect2Bridge::cleanup()
     // The SDK destructor unregisters the device and destroys its pipeline.
     // Its callbacks can still reach the disconnected Stream objects.
     device.reset();
+    packetPipeline = nullptr;
   }
-#ifdef KINECT_IMAGE_OPENCL
-  gpu.reset();
-#endif
 #ifdef KINECT_NATIVE_JPEG
   nativeColor.reset();
 #endif
@@ -725,7 +773,11 @@ std::unique_ptr<libfreenect2::Freenect2Device> Kinect2Bridge::openDevice(
     return nullptr;
 
   // openDevice consumes the pipeline even when it fails.
-  return std::unique_ptr<libfreenect2::Freenect2Device>(freenect2.openDevice(sensor, pipeline.release()));
+  auto *candidate = pipeline.release();
+  std::unique_ptr<libfreenect2::Freenect2Device> opened(freenect2.openDevice(sensor, candidate));
+  if(opened)
+    packetPipeline = candidate;
+  return opened;
 }
 
 bool Kinect2Bridge::initDevice(const std::string &sensor)
@@ -1097,7 +1149,7 @@ bool Kinect2Bridge::receive(Stream &stream)
 #endif
 #ifdef KINECT_IMAGE_OPENCL
     if(gpu)
-      acquireGpu(acquired.frames, isColor, requested, gpuFrame);
+      acquireGpu(acquired.frames, isColor, requested, gpuFrame, native);
     else
 #endif
     if(isColor)
@@ -1110,7 +1162,7 @@ bool Kinect2Bridge::receive(Stream &stream)
 
 #ifdef KINECT_IMAGE_OPENCL
   if(gpu)
-    processGpu(gpuFrame, isColor, requested, images);
+    processGpu(gpuFrame, isColor, requested, images, native);
   else
 #endif
   if(isColor)
@@ -1124,14 +1176,47 @@ bool Kinect2Bridge::receive(Stream &stream)
 
 #ifdef KINECT_IMAGE_OPENCL
 void Kinect2Bridge::acquireGpu(const libfreenect2::FrameMap &frames, bool isColor,
-                              const std::vector<bool> &requested, GpuFrame &input)
+                              const std::vector<bool> &requested, GpuFrame &input, NativeColorSample &native)
 {
   if(isColor)
   {
+#ifdef KINECT_VA_COLOR
+    Frame *source = frames.at(Frame::Color);
+#ifdef KINECT_NATIVE_JPEG
+    if(source)
+      source = &NativeColor::source(*source);
+#endif
+    auto *surface = dynamic_cast<libfreenect2::VaapiSurfaceFrame *>(source);
+    const auto &frame = checkedFrame(frames, Frame::Color, sizeColor, surface != nullptr);
+    input.packNative = surface && native.raw;
+#else
     const auto &frame = checkedFrame(frames, Frame::Color, sizeColor);
-    if(std::find(requested.begin() + COLOR_SD_RECT, requested.end(), true) != requested.end())
+#endif
+    if(input.packNative || std::find(requested.begin() + COLOR_SD_RECT, requested.end(), true) != requested.end())
     {
-      input.color = gpu->transforms.upload(cv::Mat(sizeColor, CV_8UC4, frame.data));
+      unsigned char *host = frame.data;
+#ifdef KINECT_VA_COLOR
+      if(surface)
+      {
+        if(gpu->vaColor)
+          input.color = gpu->vaColor->copy(*surface);
+        if(input.color())
+        {
+          if(!gpu->loggedSurface.exchange(true))
+            RCLCPP_INFO(node.get_logger(), "Kinect color: acquired VA ARGB and copied to an OpenCL buffer");
+        }
+        else
+        {
+          if(!surface->readBGRX())
+            throw std::runtime_error("Could not read the Kinect VA surface after OpenCL import failed");
+          host = surface->data;
+          if(!gpu->loggedSurfaceFallback.exchange(true))
+            RCLCPP_WARN(node.get_logger(), "Kinect color: using VA host BGRX after unsupported surface import");
+        }
+      }
+#endif
+      if(!input.color())
+        input.color = gpu->transforms.upload(cv::Mat(sizeColor, CV_8UC4, host));
       input.rgbx = frame.format == Frame::RGBX;
       if(requested[COLOR_SD_RECT])
       {
@@ -1154,12 +1239,18 @@ void Kinect2Bridge::acquireGpu(const libfreenect2::FrameMap &frames, bool isColo
 }
 
 void Kinect2Bridge::processGpu(const GpuFrame &input, bool isColor, std::vector<bool> &requested,
-                              std::vector<cv::Mat> &images)
+                              std::vector<cv::Mat> &images, NativeColorSample &native)
 {
   using View = ImageTransformsOpenCL::View;
   auto output = [&](Image image) -> cv::Mat * { return requested[image] ? &images[image] : nullptr; };
   if(isColor)
   {
+    if(input.packNative)
+    {
+      cv::Mat pixels(sizeColor, CV_8UC3, native.raw->data.data());
+      gpu->transforms.color(gpu->colorQueue, input.color, input.rgbx, sizeColor, View::SensorNative,
+                            &pixels, nullptr);
+    }
     if(std::find(requested.begin() + COLOR_HD, requested.end(), true) == requested.end())
       return;
     auto view = [&](View geometry, Image bgr, Image mono) {
