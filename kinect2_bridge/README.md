@@ -159,6 +159,12 @@ separately selected registration device uses the host input path. The RGB
 and IR/depth streams each keep an in-order command queue. The first
 completed RGB, scalar and SD registered-color readbacks are logged.
 
+Requested GPU outputs use packed, frame-owned ROS message storage for the
+final readback. For example, an HD color image avoids a 6,220,800-byte
+host copy before image_transport. Each acquisition owns its message until
+ordered publication. CPU transforms and backends that return a separate
+or padded view are copied into the message with their actual row stride.
+
 A CPU configuration runs the existing OpenCV and SDK transforms. If the
 image GPU context or its kernels cannot initialize, the startup log gives
 the reason for choosing CPU. An error on an active GPU worker follows the

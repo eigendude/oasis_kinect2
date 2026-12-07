@@ -279,7 +279,11 @@ bool DepthRegistrationOpenCL::registerDepth(rclcpp::Logger& logger, const cv::Ma
     return false;
   cl::Event ready;
   CHECK_CL_RETURN(logger, data->queue.enqueueWriteBuffer(data->bufferDepth, CL_TRUE, 0, data->sizeDepth, depth.data, nullptr, &ready));
-  return registerBuffer(logger, data->bufferDepth, ready, registered);
+  cv::Mat result;
+  if(!registerBuffer(logger, data->bufferDepth, ready, result))
+    return false;
+  registered = std::move(result);
+  return true;
 }
 
 bool DepthRegistrationOpenCL::registerBuffer(rclcpp::Logger &logger, const cl::Buffer &depth,
@@ -305,9 +309,12 @@ bool DepthRegistrationOpenCL::registerBuffer(rclcpp::Logger &logger, const cl::B
 
   CHECK_CL_RETURN(logger, data->queue.enqueueNDRangeKernel(data->kernelCheckDepth, cl::NullRange, range, cl::NullRange, &eventCheckDepth1, &eventCheckDepth2[0]));
 
-  cv::Mat output(sizeRegistered, CV_16U);
-  CHECK_CL_RETURN(logger, data->queue.enqueueReadBuffer(data->bufferRegistered, CL_TRUE, 0, data->sizeRegistered, output.data, &eventCheckDepth2, &eventRead));
-  registered = std::move(output);
+  // An explicitly provided packed destination can belong to the ROS message.
+  // A padded/submatrix destination needs an independent packed transfer.
+  if(!registered.isContinuous())
+    registered.release();
+  registered.create(sizeRegistered, CV_16U);
+  CHECK_CL_RETURN(logger, data->queue.enqueueReadBuffer(data->bufferRegistered, CL_TRUE, 0, data->sizeRegistered, registered.data, &eventCheckDepth2, &eventRead));
 
 #ifdef ENABLE_PROFILING_CL
   if(data->count == 0)

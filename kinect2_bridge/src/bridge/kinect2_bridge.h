@@ -78,6 +78,8 @@ private:
     COUNT
   };
 
+  using ImageMessages = std::vector<sensor_msgs::msg::Image::UniquePtr>;
+
   enum class Session { New, Running, Stopped, Failed };
 
   // The executor can retain a dispatched timer after cancellation. It captures
@@ -120,7 +122,7 @@ private:
   void acquireGpu(libfreenect2::FrameMap &frames, bool isColor,
                   const std::vector<bool> &requested, GpuFrame &input, NativeColorSample &native);
   void processGpu(const GpuFrame &input, bool isColor, std::vector<bool> &requested,
-                  std::vector<cv::Mat> &images, NativeColorSample &native);
+                  std::vector<cv::Mat> &images, NativeColorSample &native, ImageMessages &messages);
 #endif
   void processRegisteredDepth(const cv::Mat &mirrored, const std::vector<bool> &requested,
                                  std::vector<cv::Mat> &images);
@@ -154,8 +156,11 @@ private:
   libfreenect2::Frame::Format registerColor(const cv::Mat &depth, libfreenect2::Frame &registered);
   void processIrDepth(const cv::Mat &depth, std::vector<cv::Mat> &images, std::vector<bool> &status);
   void processColor(std::vector<cv::Mat> &images, const std::vector<bool> &status);
-  void publishImages(const std::vector<cv::Mat> &images, const std_msgs::msg::Header &header, const std::vector<bool> &status, const size_t frame, Stream &stream, const size_t begin, const size_t end, NativeColorSample native = {});
-  void createImage(const cv::Mat &image, const std_msgs::msg::Header &header, const Image type, sensor_msgs::msg::Image &msgImage) const;
+  void publishImages(const std::vector<cv::Mat> &images, const std_msgs::msg::Header &header, const std::vector<bool> &status, const size_t frame, Stream &stream, const size_t begin, const size_t end, NativeColorSample native, ImageMessages messages);
+  static const char *imageEncoding(Image type);
+  static cv::Mat prepareImage(Image type, cv::Size size, sensor_msgs::msg::Image::UniquePtr &message);
+  void finishImage(const cv::Mat &pixels, const std_msgs::msg::Header &header, Image type,
+                   sensor_msgs::msg::Image::UniquePtr &message) const;
   void publishStaticTF();
   static void setThreadName(const std::string &name);
 

@@ -56,7 +56,10 @@ TEST(OpenCLRegistration, ReturnedPixelsSurviveTheNextFrameAndBackendDestruction)
   ASSERT_EQ(CL_SUCCESS, producer.enqueueWriteBuffer(buffer, CL_FALSE, 0, samples.total()*samples.elemSize(),
                                                     samples.data, nullptr, &ready));
   ASSERT_EQ(CL_SUCCESS, producer.flush());
+  std::vector<uint16_t> backing(size.area());
+  fromDevice = cv::Mat(size, CV_16U, backing.data());
   ASSERT_TRUE(shared->registerBuffer(logger, buffer, ready, fromDevice));
+  EXPECT_EQ(backing.data(), reinterpret_cast<uint16_t *>(fromDevice.data));
   EXPECT_EQ(0, cv::countNonZero(fromDevice != expected));
   cl::Context other(device);
   cl::Buffer foreign(other, CL_MEM_READ_WRITE, samples.total()*samples.elemSize());

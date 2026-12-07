@@ -1170,6 +1170,7 @@ bool Kinect2Bridge::receive(Stream &stream)
   std::vector<cv::Mat> images(COUNT);
   cv::Mat depth;
   NativeColorSample native;
+  ImageMessages messages(COUNT);
 #ifdef KINECT_IMAGE_OPENCL
   GpuFrame gpuFrame;
 #endif
@@ -1206,7 +1207,11 @@ bool Kinect2Bridge::receive(Stream &stream)
   {
     try
     {
-      processGpu(gpuFrame, isColor, requested, images, native);
+      processGpu(gpuFrame, isColor, requested, images, native, messages);
+      // Every requested host readback has completed. DDS publication may
+      // block, so return SDK pool slots before waiting for ordered output.
+      gpuFrame.depthOwner.reset();
+      gpuFrame.irOwner.reset();
     }
     catch(...)
     {
@@ -1224,7 +1229,7 @@ bool Kinect2Bridge::receive(Stream &stream)
   else
     processIrDepth(depth, images, requested);
 
-  publishImages(images, header, requested, frame, stream, isColor ? COLOR_HD : IR_SD, isColor ? COUNT : COLOR_HD, std::move(native));
+  publishImages(images, header, requested, frame, stream, isColor ? COLOR_HD : IR_SD, isColor ? COUNT : COLOR_HD, std::move(native), std::move(messages));
   return true;
 }
 
@@ -1314,10 +1319,15 @@ void Kinect2Bridge::acquireGpu(libfreenect2::FrameMap &frames, bool isColor,
 }
 
 void Kinect2Bridge::processGpu(const GpuFrame &input, bool isColor, std::vector<bool> &requested,
-                              std::vector<cv::Mat> &images, NativeColorSample &native)
+                              std::vector<cv::Mat> &images, NativeColorSample &native, ImageMessages &messages)
 {
   using View = ImageTransformsOpenCL::View;
-  auto output = [&](Image image) -> cv::Mat * { return requested[image] ? &images[image] : nullptr; };
+  auto output = [&](Image image, cv::Size size) -> cv::Mat * {
+    if(!requested[image])
+      return nullptr;
+    images[image] = prepareImage(image, size, messages[image]);
+    return &images[image];
+  };
   if(isColor)
   {
     if(input.packNative)
@@ -1329,8 +1339,9 @@ void Kinect2Bridge::processGpu(const GpuFrame &input, bool isColor, std::vector<
     if(std::find(requested.begin() + COLOR_HD, requested.end(), true) == requested.end())
       return;
     auto view = [&](View geometry, Image bgr, Image mono) {
+      const auto size = geometry == View::HalfArea || geometry == View::RectifiedQHD ? sizeLowRes : sizeColor;
       gpu->transforms.color(gpu->colorQueue, input.color, input.rgbx, sizeColor, geometry,
-                            output(bgr), output(mono));
+                            output(bgr, size), output(mono, size));
     };
     view(View::Native, COLOR_HD, MONO_HD);
     view(View::RectifiedHD, COLOR_HD_RECT, MONO_HD_RECT);
@@ -1356,27 +1367,28 @@ void Kinect2Bridge::processGpu(const GpuFrame &input, bool isColor, std::vector<
     else
     {
       gpu->transforms.color(gpu->depthQueue, registered, format == Frame::RGBX, sizeIr,
-                            View::Native, output(COLOR_SD_RECT), nullptr);
+                            View::Native, output(COLOR_SD_RECT, sizeIr), nullptr);
       if(!gpu->loggedRegisteredColor.exchange(true))
         RCLCPP_INFO(node.get_logger(), "Completed Kinect SD color registration and packing on OpenCL");
     }
   }
 
-  gpu->transforms.scalar(gpu->depthQueue, input.ir, false, output(IR_SD), output(IR_SD_RECT));
+  gpu->transforms.scalar(gpu->depthQueue, input.ir, false, output(IR_SD, sizeIr), output(IR_SD_RECT, sizeIr));
   const bool registers = requested[DEPTH_HD] || requested[DEPTH_QHD];
 #ifdef KINECT_CL_REGISTRATION_INPUT
   if(registers && gpu->regLow && gpu->regHigh)
   {
     cl::Buffer prepared;
     cl::Event ready;
-    gpu->transforms.scalar(gpu->depthQueue, input.depth, true, output(DEPTH_SD),
-                           output(DEPTH_SD_RECT), &prepared, &ready);
+    gpu->transforms.scalar(gpu->depthQueue, input.depth, true, output(DEPTH_SD, sizeIr),
+                           output(DEPTH_SD_RECT, sizeIr), &prepared, &ready);
     auto publishRegistered = [&](Image view, OpenCLRegistrationInput &backend, std::mutex &mutex) {
       if(!requested[view])
         return;
       std::lock_guard lock(mutex);
       auto logger = node.get_logger();
-      if(!backend.registerBuffer(logger, prepared, ready, images[view]))
+      auto *destination = output(view, view == DEPTH_HD ? sizeColor : sizeLowRes);
+      if(!backend.registerBuffer(logger, prepared, ready, *destination))
         throw std::runtime_error("Shared Kinect depth registration failed");
     };
     publishRegistered(DEPTH_QHD, *gpu->regLow, lockRegLowRes);
@@ -1385,8 +1397,9 @@ void Kinect2Bridge::processGpu(const GpuFrame &input, bool isColor, std::vector<
   }
 #endif
   const bool needsNative = requested[DEPTH_SD] || registers;
+  auto *raw = output(DEPTH_SD, sizeIr);
   gpu->transforms.scalar(gpu->depthQueue, input.depth, true,
-                         needsNative ? &images[DEPTH_SD] : nullptr, output(DEPTH_SD_RECT));
+                         !raw && registers ? &images[DEPTH_SD] : raw, output(DEPTH_SD_RECT, sizeIr));
   if((input.ir() || needsNative || requested[DEPTH_SD_RECT]) && !gpu->loggedScalar.exchange(true))
     RCLCPP_INFO(node.get_logger(), "Completed Kinect IR/depth OpenCL transform and readback");
   processRegisteredDepth(images[DEPTH_SD], requested, images);
@@ -1532,9 +1545,8 @@ void Kinect2Bridge::processColor(std::vector<cv::Mat> &images, const std::vector
   }
 }
 
-void Kinect2Bridge::publishImages(const std::vector<cv::Mat> &images, const std_msgs::msg::Header &header, const std::vector<bool> &status, const size_t frame, Stream &stream, const size_t begin, const size_t end, NativeColorSample native)
+void Kinect2Bridge::publishImages(const std::vector<cv::Mat> &images, const std_msgs::msg::Header &header, const std::vector<bool> &status, const size_t frame, Stream &stream, const size_t begin, const size_t end, NativeColorSample native, ImageMessages imageMsgs)
 {
-  std::vector<sensor_msgs::msg::Image::UniquePtr> imageMsgs(COUNT);
   auto irHeader = header;
   irHeader.frame_id = baseNameTF + K2_TF_IR_OPT_FRAME;
   auto rgbHeader = header;
@@ -1545,8 +1557,7 @@ void Kinect2Bridge::publishImages(const std::vector<cv::Mat> &images, const std_
     if(!status[i])
       continue;
     const auto &opticalHeader = i < DEPTH_HD || i == COLOR_SD_RECT ? irHeader : rgbHeader;
-    imageMsgs[i] = std::make_unique<sensor_msgs::msg::Image>();
-    createImage(images[i], opticalHeader, static_cast<Image>(i), *imageMsgs[i]);
+    finishImage(images[i], opticalHeader, static_cast<Image>(i), imageMsgs[i]);
   }
 
   {
@@ -1596,39 +1607,61 @@ void Kinect2Bridge::publishImages(const std::vector<cv::Mat> &images, const std_
   publicationChanged.notify_all();
 }
 
-void Kinect2Bridge::createImage(const cv::Mat &image, const std_msgs::msg::Header &header, const Image type, sensor_msgs::msg::Image &msgImage) const
+const char *Kinect2Bridge::imageEncoding(const Image type)
 {
-  std::string encoding;
   switch(type)
   {
   case IR_SD:
   case IR_SD_RECT:
-    encoding = sensor_msgs::image_encodings::MONO16;
-    break;
+    return sensor_msgs::image_encodings::MONO16;
   case DEPTH_SD:
   case DEPTH_SD_RECT:
   case DEPTH_HD:
   case DEPTH_QHD:
-    encoding = sensor_msgs::image_encodings::TYPE_16UC1;
-    break;
+    return sensor_msgs::image_encodings::TYPE_16UC1;
   case COLOR_SD_RECT:
   case COLOR_HD:
   case COLOR_HD_RECT:
   case COLOR_QHD:
   case COLOR_QHD_RECT:
-    encoding = sensor_msgs::image_encodings::BGR8;
-    break;
+    return sensor_msgs::image_encodings::BGR8;
   case MONO_HD:
   case MONO_HD_RECT:
   case MONO_QHD:
   case MONO_QHD_RECT:
-    encoding = sensor_msgs::image_encodings::MONO8;
-    break;
+    return sensor_msgs::image_encodings::MONO8;
   case COUNT:
-    throw std::invalid_argument("Invalid Kinect image type");
+    break;
   }
+  throw std::invalid_argument("Invalid Kinect image type");
+}
 
-  cv_bridge::CvImage(header, encoding, image).toImageMsg(msgImage);
+cv::Mat Kinect2Bridge::prepareImage(Image type, cv::Size size, sensor_msgs::msg::Image::UniquePtr &message)
+{
+  const int layout = type <= DEPTH_QHD ? CV_16UC1 : type < MONO_HD ? CV_8UC3 : CV_8UC1;
+  const uint16_t one = 1;
+  message = std::make_unique<sensor_msgs::msg::Image>();
+  message->width = size.width;
+  message->height = size.height;
+  message->encoding = imageEncoding(type);
+  message->is_bigendian = *reinterpret_cast<const uint8_t *>(&one) == 0;
+  message->step = size.width * CV_ELEM_SIZE(layout);
+  message->data.resize(message->height * message->step);
+  return cv::Mat(size, layout, message->data.data(), message->step);
+}
+
+void Kinect2Bridge::finishImage(const cv::Mat &pixels, const std_msgs::msg::Header &header,
+                                Image type, sensor_msgs::msg::Image::UniquePtr &message) const
+{
+  if(message && pixels.data == message->data.data() && pixels.step == message->step &&
+     pixels.cols == static_cast<int>(message->width) && pixels.rows == static_cast<int>(message->height))
+  {
+    message->header = header;
+    return;
+  }
+  auto copy = std::make_unique<sensor_msgs::msg::Image>();
+  cv_bridge::CvImage(header, imageEncoding(type), pixels).toImageMsg(*copy);
+  message = std::move(copy);
 }
 
 void Kinect2Bridge::publishStaticTF()

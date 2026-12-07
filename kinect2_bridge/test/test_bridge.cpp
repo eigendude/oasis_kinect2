@@ -67,6 +67,34 @@ public:
     depthRegLowRes = std::move(backend);
   }
 
+  void checkPublicationStorage()
+  {
+    sensor_msgs::msg::Image::UniquePtr message;
+    std_msgs::msg::Header header;
+    header.frame_id = "test_optical";
+    cv::Mat pixels = prepareImage(COLOR_HD, {9, 4}, message);
+    pixels.setTo(cv::Scalar(2, 8, 11));
+    auto *backing = message->data.data();
+    auto *original = message.get();
+    finishImage(pixels, header, COLOR_HD, message);
+    ASSERT_EQ(original, message.get());
+    EXPECT_EQ(backing, message->data.data());
+    EXPECT_EQ(27u, message->step);
+    EXPECT_EQ("bgr8", message->encoding);
+    EXPECT_EQ(header, message->header);
+    auto first = std::move(message);
+    auto next = prepareImage(COLOR_HD, {9, 4}, message);
+    next.setTo(cv::Scalar(41, 42, 43));
+    // Simulate a transform replacing its output with a padded view.
+    auto padded = next(cv::Rect(2, 0, 5, next.rows));
+    finishImage(padded, header, COLOR_HD, message);
+    EXPECT_EQ(15u, message->step);
+    ASSERT_EQ(60u, message->data.size());
+    for(size_t i = 0; i < message->data.size(); i++)
+      EXPECT_EQ(41 + i % 3, message->data.data()[i]);
+    EXPECT_EQ(2, first->data.data()[0]);
+  }
+
   // Exercise the same cache fill, SDK registration and conversion as a
   // worker, with a new color frame arriving between registration and use.
   void checkRegisteredColor()
@@ -188,6 +216,12 @@ protected:
     return node->create_subscription<Message>("kinect2/" + path, 4, [](const Message &) {});
   }
 };
+
+TEST_F(BridgeTest, PublishesOwnedPackedBuffersAndCopiesReallocatedViews)
+{
+  makeBridge();
+  bridge->checkPublicationStorage();
+}
 
 TEST_F(BridgeTest, StopBeforeStartAndRestartRejection)
 {
