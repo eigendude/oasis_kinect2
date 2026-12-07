@@ -13,7 +13,7 @@ const char source[] =
 ;
 
 template<class... Args>
-void dispatch(const cl::Program &program, const cl::CommandQueue &queue,
+cl::Event dispatch(const cl::Program &program, const cl::CommandQueue &queue,
               const char *name, cv::Size size, const Args &...args)
 {
   // Workers may use the same program concurrently. Each enqueue owns its
@@ -23,7 +23,10 @@ void dispatch(const cl::Program &program, const cl::CommandQueue &queue,
   checkCl(error, name);
   cl_uint i = 0;
   (checkCl(kernel.setArg(i++, args), name), ...);
-  checkCl(queue.enqueueNDRangeKernel(kernel, cl::NullRange, cl::NDRange(size.width, size.height)), name);
+  cl::Event complete;
+  checkCl(queue.enqueueNDRangeKernel(kernel, cl::NullRange, cl::NDRange(size.width, size.height),
+                                     cl::NullRange, nullptr, &complete), name);
+  return complete;
 }
 
 cl::Buffer output(const cl::Context &context, cv::Mat *mat, cv::Size size, int type)
@@ -166,14 +169,30 @@ void ImageTransformsOpenCL::color(const cl::CommandQueue &queue, const cl::Buffe
 }
 
 void ImageTransformsOpenCL::scalar(const cl::CommandQueue &queue, const cl::Buffer &input,
-                                   bool depth, cv::Mat *raw, cv::Mat *rectified) const
+                                   bool depth, cv::Mat *raw, cv::Mat *rectified, cl::Buffer *prepared, cl::Event *ready) const
 {
-  if(!raw && !rectified)
+  if(!raw && !rectified && !prepared)
     return;
-  auto pixels = output(context_, raw, ir_.size, CV_16UC1);
+  cl::Buffer pixels;
+  if(prepared)
+  {
+    cl_int error;
+    pixels = cl::Buffer(context_, CL_MEM_READ_WRITE, ir_.size.area() * sizeof(cl_ushort), nullptr, &error);
+    checkCl(error, "allocate shared mirrored depth");
+    if(raw)
+      raw->create(ir_.size, CV_16UC1);
+  }
+  else
+    pixels = output(context_, raw, ir_.size, CV_16UC1);
   auto rect = output(context_, rectified, ir_.size, CV_16UC1);
-  dispatch(program_, queue, "scalar_view", ir_.size, input, static_cast<cl_int>(depth),
+  auto complete = dispatch(program_, queue, "scalar_view", ir_.size, input, static_cast<cl_int>(depth),
            ir_.xy, ir_.fractions, depthNearest_, pixels, rect);
   read(queue, pixels, raw);
   read(queue, rect, rectified);
+  if(prepared)
+  {
+    *prepared = std::move(pixels);
+    *ready = std::move(complete);
+    checkCl(queue.flush(), "flush shared depth producer");
+  }
 }

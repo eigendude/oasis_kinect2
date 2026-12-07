@@ -15,6 +15,15 @@
 #ifdef KINECT_IMAGE_OPENCL
 #include "color_registration_opencl.h"
 #include "image_transforms_opencl.h"
+#include "opencl_checks.h"
+#if __has_include(<kinect2_registration/opencl_input.h>)
+#include <kinect2_registration/opencl_input.h>
+#define KINECT_CL_REGISTRATION_INPUT 1
+#endif
+#if defined(LIBFREENECT2_WITH_OPENCL_SUPPORT) && __has_include(<libfreenect2/opencl_depth_frame.hpp>)
+#include <libfreenect2/opencl_depth_frame.hpp>
+#define KINECT_CL_DEPTH_FRAMES 1
+#endif
 #ifdef KINECT_VA_SHARING
 #include "va_color_opencl.h"
 #endif
@@ -100,6 +109,7 @@ void registerDepth(DepthRegistration &backend, rclcpp::Logger logger, const cv::
 #ifdef KINECT_IMAGE_OPENCL
 struct Kinect2Bridge::GpuFrame
 {
+  std::unique_ptr<Frame> irOwner, depthOwner;
   cl::Buffer color, ir, depth;
   bool rgbx = false;
   bool packNative = false;
@@ -107,8 +117,21 @@ struct Kinect2Bridge::GpuFrame
 
 struct Kinect2Bridge::GpuState
 {
+  static cl::Context decoderContext(Kinect2Bridge &bridge, const cl::Device &device)
+  {
+#ifdef KINECT_CL_DEPTH_FRAMES
+    cl_context context = nullptr;
+    cl_device_id selected = nullptr;
+    if(bridge.packetPipeline &&
+       libfreenect2::getOpenCLDepthDevice(*bridge.packetPipeline, &context, &selected) &&
+       context && selected == device())
+      return cl::Context(context, true);
+#endif
+    return {};
+  }
+  cl::Context sdkContext;
 #ifdef KINECT_VA_COLOR
-  static std::unique_ptr<VaColorOpenCL> matchColor(Kinect2Bridge &bridge, const cl::Device &device)
+  static std::unique_ptr<VaColorOpenCL> matchColor(Kinect2Bridge &bridge, const cl::Device &device, const cl::Context &context)
   {
     if(!bridge.packetPipeline)
       return {};
@@ -117,7 +140,7 @@ struct Kinect2Bridge::GpuState
       return {};
     try
     {
-      return std::make_unique<VaColorOpenCL>(display, device);
+      return std::make_unique<VaColorOpenCL>(display, device, clGetExtensionFunctionAddressForPlatform, context);
     }
     catch(const std::exception &error)
     {
@@ -131,12 +154,12 @@ struct Kinect2Bridge::GpuState
     : GpuState(bridge, ImageTransformsOpenCL::selectGpu(deviceIndex)) {}
 
   GpuState(Kinect2Bridge &bridge, const cl::Device &device)
-    :
+    : sdkContext(decoderContext(bridge, device)),
 #ifdef KINECT_VA_COLOR
-      vaColor(matchColor(bridge, device)),
-      transforms(device, vaColor ? vaColor->context() : cl::Context(),
+      vaColor(matchColor(bridge, device, sdkContext)),
+      transforms(device, vaColor ? vaColor->context() : sdkContext,
 #else
-      transforms(device, {},
+      transforms(device, sdkContext,
 #endif
                  bridge.map1Color, bridge.map2Color, bridge.map1LowRes,
                  bridge.map2LowRes, bridge.map1Ir, bridge.map2Ir),
@@ -153,6 +176,9 @@ struct Kinect2Bridge::GpuState
 #endif
   }
 
+#ifdef KINECT_CL_REGISTRATION_INPUT
+  OpenCLRegistrationInput *regLow = nullptr, *regHigh = nullptr;
+#endif
   ImageTransformsOpenCL transforms;
   ColorRegistrationOpenCL registration;
   cl::CommandQueue colorQueue, depthQueue;
@@ -306,6 +332,8 @@ void Kinect2Bridge::cleanup()
   // while its decoder-owned VADisplay is still valid.
   gpu.reset();
 #endif
+  depthRegLowRes.reset();
+  depthRegHighRes.reset();
   if(device)
   {
     try
@@ -333,8 +361,6 @@ void Kinect2Bridge::cleanup()
   nativeColor.reset();
 #endif
   registration.reset();
-  depthRegLowRes.reset();
-  depthRegHighRes.reset();
   imagePubs.clear();
   infoHDDepthPub.reset();
   infoQHDDepthPub.reset();
@@ -428,10 +454,7 @@ bool Kinect2Bridge::initialize()
 
   initCalibration(calib_path, sensor);
 
-  if(!initRegistration(reg_method, reg_dev, maxDepth))
-  {
-    return false;
-  }
+  registration = std::make_unique<libfreenect2::Registration>(irParams, colorParams);
 
 #ifdef KINECT_IMAGE_OPENCL
   const bool gpuDecoder = depth_method == "opencl" || depth_method == "clkde";
@@ -454,6 +477,15 @@ bool Kinect2Bridge::initialize()
   RCLCPP_INFO(node.get_logger(), "Kinect image transforms: CPU (OpenCL not built)");
 #endif
 
+  if(!initRegistration(reg_method, reg_dev, maxDepth))
+  {
+    return false;
+  }
+
+#ifdef KINECT_CL_DEPTH_FRAMES
+  if(gpu && gpu->sdkContext() && libfreenect2::setOpenCLDepthFrames(*packetPipeline, true))
+    RCLCPP_INFO(node.get_logger(), "Kinect OpenCL decoder shares frame-owned depth and IR buffers");
+#endif
   createCameraInfo();
   initTopics(queueSize, base_name);
 
@@ -496,14 +528,23 @@ bool Kinect2Bridge::initRegistration(const std::string &method, const int32_t de
   depthRegLowRes.reset(DepthRegistration::New(logger, reg));
   depthRegHighRes.reset(DepthRegistration::New(logger, reg));
 
+#ifdef KINECT_CL_REGISTRATION_INPUT
+  if(gpu)
+  {
+    gpu->regLow = dynamic_cast<OpenCLRegistrationInput *>(depthRegLowRes.get());
+    gpu->regHigh = dynamic_cast<OpenCLRegistrationInput *>(depthRegHighRes.get());
+    if(!gpu->regLow || !gpu->regHigh ||
+       !gpu->regLow->useContext(gpu->transforms.context(), gpu->transforms.device(), device) ||
+       !gpu->regHigh->useContext(gpu->transforms.context(), gpu->transforms.device(), device))
+      gpu->regLow = gpu->regHigh = nullptr;
+  }
+#endif
   if(!depthRegLowRes || !depthRegHighRes ||
      !depthRegLowRes->init(logger, cameraMatrixLowRes, sizeLowRes, cameraMatrixDepth, sizeIr, distortionDepth, rotation, translation, 0.5f, maxDepth, device) ||
      !depthRegHighRes->init(logger, cameraMatrixColor, sizeColor, cameraMatrixDepth, sizeIr, distortionDepth, rotation, translation, 0.5f, maxDepth, device))
   {
     return false;
   }
-
-  registration = std::make_unique<libfreenect2::Registration>(irParams, colorParams);
 
   return true;
 }
@@ -1162,7 +1203,20 @@ bool Kinect2Bridge::receive(Stream &stream)
 
 #ifdef KINECT_IMAGE_OPENCL
   if(gpu)
-    processGpu(gpuFrame, isColor, requested, images, native);
+  {
+    try
+    {
+      processGpu(gpuFrame, isColor, requested, images, native);
+    }
+    catch(...)
+    {
+      // Even if an intermediate enqueue fails, queued reads of SDK slots
+      // must complete before the failing worker unwinds its frame owners.
+      if(gpuFrame.depthOwner || gpuFrame.irOwner)
+        gpu->depthQueue.finish();
+      throw;
+    }
+  }
   else
 #endif
   if(isColor)
@@ -1175,7 +1229,7 @@ bool Kinect2Bridge::receive(Stream &stream)
 }
 
 #ifdef KINECT_IMAGE_OPENCL
-void Kinect2Bridge::acquireGpu(const libfreenect2::FrameMap &frames, bool isColor,
+void Kinect2Bridge::acquireGpu(libfreenect2::FrameMap &frames, bool isColor,
                               const std::vector<bool> &requested, GpuFrame &input, NativeColorSample &native)
 {
   if(isColor)
@@ -1228,13 +1282,34 @@ void Kinect2Bridge::acquireGpu(const libfreenect2::FrameMap &frames, bool isColo
   }
   else
   {
-    const auto &ir = checkedFrame(frames, Frame::Ir, sizeIr);
-    const auto &depth = checkedFrame(frames, Frame::Depth, sizeIr);
-    if(requested[IR_SD] || requested[IR_SD_RECT])
-      input.ir = gpu->transforms.upload(cv::Mat(sizeIr, CV_32FC1, ir.data));
-    if(std::find(requested.begin() + DEPTH_SD, requested.begin() + COLOR_HD, true) !=
-       requested.begin() + COLOR_HD)
-      input.depth = gpu->transforms.upload(cv::Mat(sizeIr, CV_32FC1, depth.data));
+    auto acquire = [&](Frame::Type type, bool required, cl::Buffer &pixels, std::unique_ptr<Frame> &owner) {
+#ifdef KINECT_CL_DEPTH_FRAMES
+      auto *source = dynamic_cast<libfreenect2::OpenCLDepthFrame *>(frames.at(type));
+      if(source)
+      {
+        checkedFrame(frames, type, sizeIr, true);
+        if(!required)
+          return;
+        pixels = cl::Buffer(source->buffer(), true);
+        cl::Event ready(source->ready(), true);
+        if(!pixels() || !ready() || pixels.getInfo<CL_MEM_CONTEXT>()() != gpu->transforms.context()() ||
+           ready.getInfo<CL_EVENT_CONTEXT>()() != gpu->transforms.context()() ||
+           pixels.getInfo<CL_MEM_SIZE>() < sizeIr.area() * sizeof(float))
+          throw std::runtime_error("Invalid OpenCL depth frame or context");
+        std::vector<cl::Event> wait{ready};
+        checkCl(gpu->depthQueue.enqueueBarrierWithWaitList(&wait), "wait for Kinect depth decode");
+        owner.reset(source);
+        frames.at(type) = nullptr; // worker owns the pool slot through final use
+        return;
+      }
+#endif
+      const auto &frame = checkedFrame(frames, type, sizeIr);
+      if(required)
+        pixels = gpu->transforms.upload(cv::Mat(sizeIr, CV_32FC1, frame.data));
+    };
+    acquire(Frame::Ir, requested[IR_SD] || requested[IR_SD_RECT], input.ir, input.irOwner);
+    acquire(Frame::Depth, std::find(requested.begin() + DEPTH_SD, requested.begin() + COLOR_HD, true) !=
+            requested.begin() + COLOR_HD, input.depth, input.depthOwner);
   }
 }
 
@@ -1288,9 +1363,28 @@ void Kinect2Bridge::processGpu(const GpuFrame &input, bool isColor, std::vector<
   }
 
   gpu->transforms.scalar(gpu->depthQueue, input.ir, false, output(IR_SD), output(IR_SD_RECT));
-  // The two registration backends own separate OpenCL/CPU contexts and take
-  // host millimetres. Share the single native readback with raw depth.
-  const bool needsNative = requested[DEPTH_SD] || requested[DEPTH_HD] || requested[DEPTH_QHD];
+  const bool registers = requested[DEPTH_HD] || requested[DEPTH_QHD];
+#ifdef KINECT_CL_REGISTRATION_INPUT
+  if(registers && gpu->regLow && gpu->regHigh)
+  {
+    cl::Buffer prepared;
+    cl::Event ready;
+    gpu->transforms.scalar(gpu->depthQueue, input.depth, true, output(DEPTH_SD),
+                           output(DEPTH_SD_RECT), &prepared, &ready);
+    auto publishRegistered = [&](Image view, OpenCLRegistrationInput &backend, std::mutex &mutex) {
+      if(!requested[view])
+        return;
+      std::lock_guard lock(mutex);
+      auto logger = node.get_logger();
+      if(!backend.registerBuffer(logger, prepared, ready, images[view]))
+        throw std::runtime_error("Shared Kinect depth registration failed");
+    };
+    publishRegistered(DEPTH_QHD, *gpu->regLow, lockRegLowRes);
+    publishRegistered(DEPTH_HD, *gpu->regHigh, lockRegHighRes);
+    return;
+  }
+#endif
+  const bool needsNative = requested[DEPTH_SD] || registers;
   gpu->transforms.scalar(gpu->depthQueue, input.depth, true,
                          needsNative ? &images[DEPTH_SD] : nullptr, output(DEPTH_SD_RECT));
   if((input.ir() || needsNative || requested[DEPTH_SD_RECT]) && !gpu->loggedScalar.exchange(true))

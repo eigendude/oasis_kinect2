@@ -93,6 +93,15 @@ TEST(OpenCLKinectImages, MatchesOpenCVColorGeometryMonoAndNumericDepth)
   cv::Mat unmirrored, raw;
   scalar.convertTo(unmirrored, CV_16U);
   cv::flip(unmirrored, raw, 1);
+  cl::Buffer prepared;
+  cl::Event ready;
+  gpu.scalar(queue, samples, true, nullptr, nullptr, &prepared, &ready);
+  auto consumer = gpu.makeQueue();
+  cl::vector<cl::Event> wait{ready};
+  cv::Mat fromDevice(sd, CV_16U);
+  ASSERT_EQ(CL_SUCCESS, consumer.enqueueReadBuffer(prepared, CL_TRUE, 0,
+      fromDevice.total()*fromDevice.elemSize(), fromDevice.data, &wait));
+  EXPECT_EQ(0, cv::norm(raw, fromDevice, cv::NORM_INF));
   for (bool depth : {false, true})
   {
     cv::Mat pixels, rect, expected;

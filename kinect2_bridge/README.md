@@ -147,8 +147,15 @@ message. JPEG-only demand skips the decoder and the surface path.
 
 The host BGRX path remains available when surface output or import fails.
 It uploads the requested host input once per acquisition. A failed release
-quarantines the affected slot and stops the bridge. HD/QHD depth registration uses a separate backend, so
-its input makes one intermediate readback of mirrored millimetres. The RGB
+quarantines the affected slot and stops the bridge.
+
+On a compatible OpenCL depth pipeline, the bridge and both registration
+backends select the decoder context. The bridge waits for the SDK's
+per-capture event and retains each frame until its GPU consumers finish.
+One kernel converts and mirrors float depth to uint16 millimetres and
+shares the resulting buffer and completion event with both registrations.
+Registered-only demand reads back the registered results. A CPU or
+separately selected registration device uses the host input path. The RGB
 and IR/depth streams each keep an in-order command queue. The first
 completed RGB, scalar and SD registered-color readbacks are logged.
 

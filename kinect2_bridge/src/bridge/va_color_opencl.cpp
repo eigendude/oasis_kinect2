@@ -19,7 +19,7 @@ Function extension(VaColorOpenCL::Resolve resolve, cl_platform_id platform, cons
 }
 } // namespace
 
-VaColorOpenCL::VaColorOpenCL(VADisplay display, const cl::Device &device, Resolve resolve)
+VaColorOpenCL::VaColorOpenCL(VADisplay display, const cl::Device &device, Resolve resolve, const cl::Context &shared)
     : display_(display)
 {
   const cl_platform_id platform = device.getInfo<CL_DEVICE_PLATFORM>()();
@@ -50,8 +50,23 @@ VaColorOpenCL::VaColorOpenCL(VADisplay display, const cl::Device &device, Resolv
                                               CL_TRUE,
                                               0};
   cl_int error;
-  context_ = cl::Context(device, properties, nullptr, nullptr, &error);
-  checkCl(error, "create VA-matched OpenCL context");
+  if(shared())
+  {
+    const auto props = shared.getInfo<CL_CONTEXT_PROPERTIES>();
+    bool matched = false;
+    for(size_t i = 0; i + 1 < props.size(); i += 2)
+      if(props[i] == CL_CONTEXT_VA_API_DISPLAY_INTEL &&
+         props[i + 1] == reinterpret_cast<cl_context_properties>(display_))
+        matched = true;
+    if(!matched)
+      throw std::runtime_error("Shared decoder context does not own this VA display");
+    context_ = shared;
+  }
+  else
+  {
+    context_ = cl::Context(device, properties, nullptr, nullptr, &error);
+    checkCl(error, "create VA-matched OpenCL context");
+  }
   queue_ = cl::CommandQueue(context_, device, 0, &error);
   checkCl(error, "create VA import queue");
 }

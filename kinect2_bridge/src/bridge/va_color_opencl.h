@@ -17,7 +17,7 @@ class VaColorOpenCL
 public:
   using Resolve = decltype(&clGetExtensionFunctionAddressForPlatform);
   VaColorOpenCL(VADisplay display, const cl::Device &device,
-                Resolve resolve = clGetExtensionFunctionAddressForPlatform);
+                Resolve resolve = clGetExtensionFunctionAddressForPlatform, const cl::Context &shared = {});
   const cl::Context &context() const
   {
     return context_;

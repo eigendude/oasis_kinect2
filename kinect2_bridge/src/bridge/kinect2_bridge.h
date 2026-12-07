@@ -117,7 +117,7 @@ private:
   struct GpuState;
   struct GpuFrame;
   std::unique_ptr<GpuState> gpu;
-  void acquireGpu(const libfreenect2::FrameMap &frames, bool isColor,
+  void acquireGpu(libfreenect2::FrameMap &frames, bool isColor,
                   const std::vector<bool> &requested, GpuFrame &input, NativeColorSample &native);
   void processGpu(const GpuFrame &input, bool isColor, std::vector<bool> &requested,
                   std::vector<cv::Mat> &images, NativeColorSample &native);

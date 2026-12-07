@@ -28,7 +28,8 @@ public:
   // Float intensity/depth inputs share the saturating, mirrored conversion.
   // Rectified depth uses nearest-neighbor sampling; IR uses bilinear sampling.
   void scalar(const cl::CommandQueue &queue, const cl::Buffer &input, bool depth,
-              cv::Mat *raw, cv::Mat *rectified) const;
+              cv::Mat *raw, cv::Mat *rectified, cl::Buffer *prepared = nullptr,
+              cl::Event *ready = nullptr) const;
 
 private:
   struct Map { cl::Buffer xy, fractions; cv::Size size; };

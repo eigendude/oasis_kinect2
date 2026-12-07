@@ -149,6 +149,24 @@ bool selectDevice(std::vector<cl::Device> &devices, cl::Device &device, const in
   return selected;
 }
 
+bool DepthRegistrationOpenCL::useContext(const cl::Context &context, const cl::Device &device, int deviceId)
+{
+  if(data->program() || !context() || !device())
+    throw std::invalid_argument("Registration needs a valid shared context before initialization");
+  std::vector<cl::Platform> platforms;
+  if(cl::Platform::get(&platforms) != CL_SUCCESS)
+    return false;
+  std::vector<cl::Device> devices;
+  getDevices(platforms, devices);
+  cl::Device selected;
+  if(!selectDevice(devices, selected, deviceId) || selected() != device() ||
+     context.getInfo<CL_CONTEXT_DEVICES>() != std::vector<cl::Device>{device})
+    return false;
+  data->context = context;
+  data->device = device;
+  return true;
+}
+
 bool DepthRegistrationOpenCL::init(rclcpp::Logger& logger, const int deviceId)
 {
   std::string sourceCode;
@@ -157,32 +175,35 @@ bool DepthRegistrationOpenCL::init(rclcpp::Logger& logger, const int deviceId)
     return false;
   }
 
-  std::vector<cl::Platform> platforms;
-  CHECK_CL_RETURN(logger, cl::Platform::get(&platforms));
-
-  if(platforms.empty())
+  if(!data->context())
   {
-    OUT_ERROR(logger, "no opencl platforms found.");
-    return false;
-  }
+    std::vector<cl::Platform> platforms;
+    CHECK_CL_RETURN(logger, cl::Platform::get(&platforms));
 
-  std::vector<cl::Device> devices;
-  getDevices(platforms, devices);
+    if(platforms.empty())
+    {
+      OUT_ERROR(logger, "no opencl platforms found.");
+      return false;
+    }
 
-  OUT_INFO(logger, "devices:");
-  for(size_t i = 0; i < devices.size(); ++i)
-  {
-    OUT_INFO(logger, "  " << i << ": " FG_CYAN << deviceString(devices[i]) << NO_COLOR);
-  }
+    std::vector<cl::Device> devices;
+    getDevices(platforms, devices);
 
-  if(!selectDevice(devices, data->device, deviceId))
-  {
-    OUT_ERROR(logger, "could not find any suitable device");
-    return false;
+    OUT_INFO(logger, "devices:");
+    for(size_t i = 0; i < devices.size(); ++i)
+    {
+      OUT_INFO(logger, "  " << i << ": " FG_CYAN << deviceString(devices[i]) << NO_COLOR);
+    }
+
+    if(!selectDevice(devices, data->device, deviceId))
+    {
+      OUT_ERROR(logger, "could not find any suitable device");
+      return false;
+    }
+
+    CHECK_CL_PARAM(logger, data->context = cl::Context(data->device, NULL, NULL, NULL, &err));
   }
   OUT_INFO(logger, "selected device: " FG_YELLOW << deviceString(data->device) << NO_COLOR);
-
-  CHECK_CL_PARAM(logger, data->context = cl::Context(data->device, NULL, NULL, NULL, &err));
 
   std::string options;
   generateOptions(options);
@@ -254,12 +275,26 @@ bool DepthRegistrationOpenCL::init(rclcpp::Logger& logger, const int deviceId)
 
 bool DepthRegistrationOpenCL::registerDepth(rclcpp::Logger& logger, const cv::Mat &depth, cv::Mat &registered)
 {
+  if(depth.size() != sizeDepth || depth.type() != CV_16UC1 || !depth.isContinuous())
+    return false;
+  cl::Event ready;
+  CHECK_CL_RETURN(logger, data->queue.enqueueWriteBuffer(data->bufferDepth, CL_TRUE, 0, data->sizeDepth, depth.data, nullptr, &ready));
+  return registerBuffer(logger, data->bufferDepth, ready, registered);
+}
+
+bool DepthRegistrationOpenCL::registerBuffer(rclcpp::Logger &logger, const cl::Buffer &depth,
+                                              const cl::Event &ready, cv::Mat &registered)
+{
+  if(!depth() || !ready() || depth.getInfo<CL_MEM_CONTEXT>()() != data->context() ||
+     ready.getInfo<CL_EVENT_CONTEXT>()() != data->context() ||
+     depth.getInfo<CL_MEM_SIZE>() < data->sizeDepth)
+    return false;
   cl::Event eventRead;
-  std::vector<cl::Event> eventZero(2), eventRemap(1), eventProject(1), eventCheckDepth1(1), eventCheckDepth2(1);
+  std::vector<cl::Event> eventZero{ready, {}}, eventRemap(1), eventProject(1), eventCheckDepth1(1), eventCheckDepth2(1);
   cl::NDRange range(sizeRegistered.height * sizeRegistered.width);
 
   // Only device buffers may remain in flight if a later enqueue fails.
-  CHECK_CL_RETURN(logger, data->queue.enqueueWriteBuffer(data->bufferDepth, CL_TRUE, 0, data->sizeDepth, depth.data, NULL, &eventZero[0]));
+  CHECK_CL_RETURN(logger, data->kernelRemap.setArg(0, depth));
   CHECK_CL_RETURN(logger, data->queue.enqueueNDRangeKernel(data->kernelSetZero, cl::NullRange, range, cl::NullRange, NULL, &eventZero[1]));
 
   CHECK_CL_RETURN(logger, data->queue.enqueueNDRangeKernel(data->kernelRemap, cl::NullRange, range, cl::NullRange, &eventZero, &eventRemap[0]));

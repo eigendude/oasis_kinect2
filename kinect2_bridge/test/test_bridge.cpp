@@ -2,6 +2,11 @@
 
 #include "bridge/kinect2_bridge.h"
 #include "fake_device.h"
+#if defined(KINECT_IMAGE_OPENCL) && defined(LIBFREENECT2_WITH_OPENCL_SUPPORT) && __has_include(<libfreenect2/opencl_depth_frame.hpp>)
+#include <libfreenect2/opencl_depth_frame.hpp>
+#include <CL/opencl.hpp>
+#define TEST_CL_DEPTH_FRAME 1
+#endif
 
 #include <gtest/gtest.h>
 #include <opencv2/imgcodecs.hpp>
@@ -28,6 +33,7 @@ public:
 
   bool interruptWorkers = false;
   size_t workersStarted = 0;
+  std::unique_ptr<libfreenect2::PacketPipeline> testPipeline;
   auto statusTimer() const { return checkTimer; }
   auto frameTimer() const { return mainTimer; }
 
@@ -97,6 +103,7 @@ private:
   std::unique_ptr<libfreenect2::Freenect2Device> openDevice(
       std::string &sensor, const std::string &, int32_t) override
   {
+    packetPipeline = testPipeline.get();
     sensor = "test";
     return std::make_unique<FakeDevice>(deviceState);
   }
@@ -550,6 +557,84 @@ TEST_F(BridgeTest, NativeJpegPreservesCaptureThroughSubscriberChanges)
   capture(false); // metadata can advance with no JPEG allocation or decoder
   ASSERT_TRUE(takeSample(metadata, info));
   EXPECT_EQ(3u, decodes);
+}
+#endif
+
+#ifdef TEST_CL_DEPTH_FRAME
+class DeviceDepth : public libfreenect2::OpenCLDepthFrame
+{
+public:
+  DeviceDepth(const cl::Buffer &pixels, const cl::Event &produced, std::atomic<int> &released,
+              std::atomic<bool> &acquired)
+    : pixels(pixels), produced(produced), released(released), acquired(acquired) {}
+  ~DeviceDepth() override { ++released; }
+  cl_mem buffer() const override { acquired.store(true); return pixels(); }
+  cl_event ready() const override { return produced(); }
+private:
+  cl::Buffer pixels;
+  cl::Event produced;
+  std::atomic<int> &released;
+  std::atomic<bool> &acquired;
+};
+
+TEST_F(BridgeTest, WaitsForGpuDepthAndRetainsItsPoolSlotThroughStop)
+{
+  makeBridge();
+  bridge->testPipeline = std::make_unique<libfreenect2::OpenCLPacketPipeline>();
+  cl_context sdkContext = nullptr;
+  cl_device_id sdkDevice = nullptr;
+  if(!libfreenect2::getOpenCLDepthDevice(*bridge->testPipeline, &sdkContext, &sdkDevice))
+    GTEST_SKIP() << "SDK OpenCL decoder unavailable";
+  node->set_parameter(rclcpp::Parameter("depth_method", "opencl"));
+  node->set_parameter(rclcpp::Parameter("reg_method", "opencl"));
+  ASSERT_TRUE(bridge->start());
+  auto raw = subscribe<Image>("sd/image_depth");
+  auto registered = subscribe<Image>("qhd/image_depth_rect");
+  ASSERT_TRUE(waitUntil([&] { fire(bridge->statusTimer()); return hardware.depth; }));
+
+  cl::Context context(sdkContext, true);
+  cl::Device device(sdkDevice, true);
+  cl::CommandQueue producer(context, device);
+  std::atomic<int> released{0};
+  cv::Mat samples(424, 512, CV_32F, cv::Scalar(1250.5f));
+  samples.at<float>(0, 0) = 0;
+  samples.at<float>(0, 511) = 1001.5f;
+  for(bool cancel : {false, true})
+  {
+    fire(bridge->frameTimer());
+    cl::Buffer pixels(context, CL_MEM_READ_WRITE, samples.total() * samples.elemSize());
+    cl::UserEvent gate(context);
+    ASSERT_EQ(CL_SUCCESS, producer.enqueueWriteBuffer(pixels, CL_TRUE, 0,
+        samples.total() * samples.elemSize(), samples.data));
+    std::atomic<bool> acquired{false};
+    deliver(*hardware.depthListener, Frame::Ir, std::make_unique<TestFrame>(Frame::Ir, nullptr));
+    deliver(*hardware.depthListener, Frame::Depth, std::make_unique<DeviceDepth>(pixels, gate, released, acquired));
+    // Always open the gate before any fatal assertion or fixture teardown.
+    EXPECT_TRUE(waitUntil([&] { return acquired.load(); }));
+    EXPECT_EQ(cancel ? 1 : 0, released.load());
+    if(cancel)
+    {
+      auto closing = std::async(std::launch::async, [&] { bridge->stop(); });
+      EXPECT_EQ(std::future_status::timeout, closing.wait_for(30ms));
+      EXPECT_EQ(1, released.load());
+      EXPECT_EQ(CL_SUCCESS, gate.setStatus(CL_COMPLETE));
+      closing.get();
+    }
+    else
+    {
+      EXPECT_EQ(CL_SUCCESS, gate.setStatus(CL_COMPLETE));
+      Image message, derived;
+      ASSERT_TRUE(takeSample(raw, message));
+      ASSERT_TRUE(takeSample(registered, derived));
+      EXPECT_EQ(message.header.stamp, derived.header.stamp);
+      cv::Mat output(424, 512, CV_16UC1, message.data.data());
+      EXPECT_EQ(1002, output.at<uint16_t>(0, 0));
+      EXPECT_EQ(1250, output.at<uint16_t>(0, 1));
+      EXPECT_EQ(0, output.at<uint16_t>(0, 511));
+      ASSERT_TRUE(waitUntil([&] { return released == 1; }));
+    }
+  }
+  EXPECT_EQ(2, released.load());
 }
 #endif
 

@@ -11,8 +11,9 @@
 #pragma once
 
 #include <kinect2_registration/kinect2_registration.h>
+#include <kinect2_registration/opencl_input.h>
 
-class DepthRegistrationOpenCL : public DepthRegistration
+class DepthRegistrationOpenCL : public DepthRegistration, public OpenCLRegistrationInput
 {
 private:
   struct OCLData;
@@ -26,6 +27,9 @@ public:
 
   bool init(rclcpp::Logger& logger, const int deviceId);
 
+  bool useContext(const cl::Context &context, const cl::Device &device, int deviceId) override;
+  bool registerBuffer(rclcpp::Logger &logger, const cl::Buffer &depth,
+                      const cl::Event &ready, cv::Mat &registered) override;
   bool registerDepth(rclcpp::Logger& logger, const cv::Mat &depth, cv::Mat &registered);
 
 private:
