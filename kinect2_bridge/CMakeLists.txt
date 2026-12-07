@@ -141,6 +141,7 @@ include_directories(
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${freenect2_INCLUDE_DIRS}
+  ${kinect2_registration_INCLUDE_DIRS}
   ${OpenCV_INCLUDE_DIRS}
 )
 

@@ -129,6 +129,7 @@ install(TARGETS kinect2_registration
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION lib
+  INCLUDES DESTINATION include
 )
 
 ## Mark cpp header files for installation
@@ -138,6 +139,7 @@ install(DIRECTORY include/${PROJECT_NAME}/
   PATTERN ".svn" EXCLUDE
 )
 
+ament_export_include_directories(include)
 ament_export_targets(${PROJECT_NAME}Targets HAS_LIBRARY_TARGET)
 ament_export_dependencies(OpenCV rclcpp Eigen3)
 
