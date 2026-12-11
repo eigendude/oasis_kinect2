@@ -4,6 +4,8 @@
 #include <CL/opencl.hpp>
 #include <opencv2/core/mat.hpp>
 
+#include <mutex>
+
 class ImageTransformsOpenCL
 {
 public:
@@ -29,7 +31,8 @@ public:
   // Rectified depth uses nearest-neighbor sampling; IR uses bilinear sampling.
   void scalar(const cl::CommandQueue &queue, const cl::Buffer &input, bool depth,
               cv::Mat *raw, cv::Mat *rectified, cl::Buffer *prepared = nullptr,
-              cl::Event *ready = nullptr) const;
+              cl::Event *ready = nullptr, cv::Mat *rawViridis = nullptr,
+              cv::Mat *rectifiedViridis = nullptr) const;
 
 private:
   struct Map { cl::Buffer xy, fractions; cv::Size size; };
@@ -39,4 +42,6 @@ private:
   cl::Program program_;
   Map hd_, qhd_, ir_;
   cl::Buffer depthNearest_;
+  mutable std::once_flag initViridis_;
+  mutable cl::Buffer viridisTable_;
 };

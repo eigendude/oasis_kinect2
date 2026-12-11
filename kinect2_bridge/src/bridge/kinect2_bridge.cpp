@@ -11,6 +11,7 @@
 
 #include "kinect2_bridge.h"
 
+#include "depth_viridis.h"
 #include "kinect2_bridge/kinect2_definitions.h"
 #ifdef KINECT_IMAGE_OPENCL
 #include "color_registration_opencl.h"
@@ -216,6 +217,7 @@ Kinect2Bridge::Kinect2Bridge(rclcpp::Node& node)
   rcl_interfaces::msg::ParameterDescriptor startup;
   startup.read_only = true;
   this->node.declare_parameter<bool>("publish_native_color", false, startup);
+  this->node.declare_parameter<bool>("publish_viridis", false, startup);
   this->node.declare_parameter<bool>("publish_tf", false);
   this->node.declare_parameter<std::string>("base_name_tf", K2_DEFAULT_NS);
   this->node.declare_parameter<int>("worker_threads", 4);
@@ -698,6 +700,10 @@ void Kinect2Bridge::initTopics(const int32_t queueSize, const std::string &base_
   topics[DEPTH_HD] = K2_TOPIC_HD K2_TOPIC_IMAGE_DEPTH K2_TOPIC_IMAGE_RECT;
   topics[DEPTH_QHD] = K2_TOPIC_QHD K2_TOPIC_IMAGE_DEPTH K2_TOPIC_IMAGE_RECT;
 
+  if(node.get_parameter("publish_viridis").as_bool())
+    for(Image depth : {DEPTH_SD, DEPTH_SD_RECT, DEPTH_HD, DEPTH_QHD})
+      topics[viridisView(depth)] = topics[depth] + "_viridis";
+
   topics[COLOR_SD_RECT] = K2_TOPIC_SD K2_TOPIC_IMAGE_COLOR K2_TOPIC_IMAGE_RECT;
 
   topics[COLOR_HD] = K2_TOPIC_HD K2_TOPIC_IMAGE_COLOR;
@@ -713,12 +719,14 @@ void Kinect2Bridge::initTopics(const int32_t queueSize, const std::string &base_
   const image_transport::RequiredInterfaces interfaces{node};
   const auto qos = rclcpp::QoS(queueSize).reliable().durability_volatile();
   const rclcpp::PublisherOptions options{};
-  imagePubs.reserve(COUNT);
+  imagePubs.resize(COUNT);
   for(size_t i = 0; i < COUNT; ++i)
   {
+    if(topics[i].empty())
+      continue;
     const auto topic = base_name + topics[i];
     const auto codecParameter = configureTransport(topic, static_cast<Image>(i));
-    imagePubs.emplace_back(image_transport::create_publisher(interfaces, topic, qos, options));
+    imagePubs[i] = image_transport::create_publisher(interfaces, topic, qos, options);
     if(!codecParameter.empty() && !node.has_parameter(codecParameter))
       throw std::runtime_error("Image transport failed to declare " + codecParameter +
           ". Check that the enabled codec is installed and includes image_transport_plugins fd3ce11 "
@@ -1086,7 +1094,7 @@ void Kinect2Bridge::updateStatus(bool &isSubscribedColor, bool &isSubscribedDept
                       infoQHDDepthPub->get_subscription_count();
   for(size_t i = 0; i < COUNT; ++i)
   {
-    const bool requested = imagePubs[i].getNumSubscribers() != 0;
+    const bool requested = imagePubs[i] && imagePubs[i].getNumSubscribers() != 0;
     if(i == COLOR_SD_RECT && requested && !status[i])
     {
       std::lock_guard lock(lockRegSD);
@@ -1228,6 +1236,19 @@ bool Kinect2Bridge::receive(Stream &stream)
     processColor(images, requested);
   else
     processIrDepth(depth, images, requested);
+
+  if(!isColor)
+  {
+    for(Image source : {DEPTH_SD, DEPTH_SD_RECT, DEPTH_HD, DEPTH_QHD})
+    {
+      const auto preview = viridisView(source);
+      if(requested[preview] && !messages[preview])
+      {
+        images[preview] = prepareImage(preview, images[source].size(), messages[preview]);
+        renderDepthViridis(images[source], images[preview]);
+      }
+    }
+  }
 
   publishImages(images, header, requested, frame, stream, isColor ? COLOR_HD : IR_SD, isColor ? COUNT : COLOR_HD, std::move(native), std::move(messages));
   return true;
@@ -1374,21 +1395,23 @@ void Kinect2Bridge::processGpu(const GpuFrame &input, bool isColor, std::vector<
   }
 
   gpu->transforms.scalar(gpu->depthQueue, input.ir, false, output(IR_SD, sizeIr), output(IR_SD_RECT, sizeIr));
-  const bool registers = requested[DEPTH_HD] || requested[DEPTH_QHD];
+  const bool registers = needsDepth(requested, DEPTH_HD) || needsDepth(requested, DEPTH_QHD);
+  auto *rawPreview = output(VIRIDIS_SD, sizeIr);
+  auto *rectPreview = output(VIRIDIS_SD_RECT, sizeIr);
 #ifdef KINECT_CL_REGISTRATION_INPUT
   if(registers && gpu->regLow && gpu->regHigh)
   {
     cl::Buffer prepared;
     cl::Event ready;
     gpu->transforms.scalar(gpu->depthQueue, input.depth, true, output(DEPTH_SD, sizeIr),
-                           output(DEPTH_SD_RECT, sizeIr), &prepared, &ready);
+                           output(DEPTH_SD_RECT, sizeIr), &prepared, &ready, rawPreview, rectPreview);
     auto publishRegistered = [&](Image view, OpenCLRegistrationInput &backend, std::mutex &mutex) {
-      if(!requested[view])
+      if(!needsDepth(requested, view))
         return;
       std::lock_guard lock(mutex);
       auto logger = node.get_logger();
       auto *destination = output(view, view == DEPTH_HD ? sizeColor : sizeLowRes);
-      if(!backend.registerBuffer(logger, prepared, ready, *destination))
+      if(!backend.registerBuffer(logger, prepared, ready, destination ? *destination : images[view]))
         throw std::runtime_error("Shared Kinect depth registration failed");
     };
     publishRegistered(DEPTH_QHD, *gpu->regLow, lockRegLowRes);
@@ -1399,7 +1422,8 @@ void Kinect2Bridge::processGpu(const GpuFrame &input, bool isColor, std::vector<
   const bool needsNative = requested[DEPTH_SD] || registers;
   auto *raw = output(DEPTH_SD, sizeIr);
   gpu->transforms.scalar(gpu->depthQueue, input.depth, true,
-                         !raw && registers ? &images[DEPTH_SD] : raw, output(DEPTH_SD_RECT, sizeIr));
+                         !raw && registers ? &images[DEPTH_SD] : raw, output(DEPTH_SD_RECT, sizeIr),
+                         nullptr, nullptr, rawPreview, rectPreview);
   if((input.ir() || needsNative || requested[DEPTH_SD_RECT]) && !gpu->loggedScalar.exchange(true))
     RCLCPP_INFO(node.get_logger(), "Completed Kinect IR/depth OpenCL transform and readback");
   processRegisteredDepth(images[DEPTH_SD], requested, images);
@@ -1410,7 +1434,7 @@ void Kinect2Bridge::copyIrDepth(const libfreenect2::FrameMap &frames, cv::Mat &d
 {
   const auto &irFrame = checkedFrame(frames, Frame::Ir, sizeIr);
   const auto &depthFrame = checkedFrame(frames, Frame::Depth, sizeIr);
-  if(status[COLOR_SD_RECT] || status[DEPTH_SD] || status[DEPTH_SD_RECT] || status[DEPTH_QHD] || status[DEPTH_HD])
+  if(std::find(status.begin() + DEPTH_SD, status.begin() + COLOR_HD, true) != status.begin() + COLOR_HD)
     cv::Mat(sizeIr, CV_32FC1, depthFrame.data).copyTo(depth);
   if(status[IR_SD] || status[IR_SD_RECT])
     cv::Mat(sizeIr, CV_32FC1, irFrame.data).convertTo(images[IR_SD], CV_16U);
@@ -1476,34 +1500,25 @@ void Kinect2Bridge::processIrDepth(const cv::Mat &depth, std::vector<cv::Mat> &i
   }
 
   // DEPTH
-  cv::Mat depthShifted;
-  if(status[DEPTH_SD])
-  {
-    depth.convertTo(images[DEPTH_SD], CV_16U, 1);
-    cv::flip(images[DEPTH_SD], images[DEPTH_SD], 1);
-  }
-  if(status[DEPTH_SD_RECT] || status[DEPTH_QHD] || status[DEPTH_HD])
-  {
-    double _depthShift = 0.0;
-    depth.convertTo(depthShifted, CV_16U, 1, _depthShift);
-    cv::flip(depthShifted, depthShifted, 1);
-  }
-  if(status[DEPTH_SD_RECT])
-  {
-    cv::remap(depthShifted, images[DEPTH_SD_RECT], map1Ir, map2Ir, cv::INTER_NEAREST);
-  }
-  processRegisteredDepth(depthShifted, status, images);
+  if(std::find(status.begin() + DEPTH_SD, status.begin() + COLOR_SD_RECT, true) == status.begin() + COLOR_SD_RECT)
+    return;
+  auto &mirrored = images[DEPTH_SD];
+  depth.convertTo(mirrored, CV_16U);
+  cv::flip(mirrored, mirrored, 1);
+  if(needsDepth(status, DEPTH_SD_RECT))
+    cv::remap(mirrored, images[DEPTH_SD_RECT], map1Ir, map2Ir, cv::INTER_NEAREST);
+  processRegisteredDepth(mirrored, status, images);
 }
 
 void Kinect2Bridge::processRegisteredDepth(const cv::Mat &depthShifted, const std::vector<bool> &status,
                                               std::vector<cv::Mat> &images)
 {
-  if(status[DEPTH_QHD])
+  if(needsDepth(status, DEPTH_QHD))
   {
     std::lock_guard lock(lockRegLowRes);
     registerDepth(*depthRegLowRes, node.get_logger(), depthShifted, sizeLowRes, images[DEPTH_QHD]);
   }
-  if(status[DEPTH_HD])
+  if(needsDepth(status, DEPTH_HD))
   {
     std::lock_guard lock(lockRegHighRes);
     registerDepth(*depthRegHighRes, node.get_logger(), depthShifted, sizeColor, images[DEPTH_HD]);
@@ -1556,7 +1571,8 @@ void Kinect2Bridge::publishImages(const std::vector<cv::Mat> &images, const std_
   {
     if(!status[i])
       continue;
-    const auto &opticalHeader = i < DEPTH_HD || i == COLOR_SD_RECT ? irHeader : rgbHeader;
+    const bool irGeometry = i < DEPTH_HD || i == VIRIDIS_SD || i == VIRIDIS_SD_RECT || i == COLOR_SD_RECT;
+    const auto &opticalHeader = irGeometry ? irHeader : rgbHeader;
     finishImage(images[i], opticalHeader, static_cast<Image>(i), imageMsgs[i]);
   }
 
@@ -1619,6 +1635,11 @@ const char *Kinect2Bridge::imageEncoding(const Image type)
   case DEPTH_HD:
   case DEPTH_QHD:
     return sensor_msgs::image_encodings::TYPE_16UC1;
+  case VIRIDIS_SD:
+  case VIRIDIS_SD_RECT:
+  case VIRIDIS_HD:
+  case VIRIDIS_QHD:
+    return sensor_msgs::image_encodings::RGB8;
   case COLOR_SD_RECT:
   case COLOR_HD:
   case COLOR_HD_RECT:

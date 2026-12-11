@@ -110,5 +110,20 @@ TEST(OpenCLKinectImages, MatchesOpenCVColorGeometryMonoAndNumericDepth)
     EXPECT_EQ(0, cv::norm(raw, pixels, cv::NORM_INF));
     SCOPED_TRACE(depth);
     EXPECT_EQ(0, cv::norm(expected, rect, cv::NORM_INF));
+    if(depth)
+    {
+      cv::Mat rawRgb, rectRgb;
+      gpu.scalar(queue, samples, true, nullptr, nullptr, nullptr, nullptr, &rawRgb, &rectRgb);
+      auto checkPreview = [](const cv::Mat &depthMm, const cv::Mat &rgb) {
+        cv::Mat gray, reference;
+        cv::convertScaleAbs(depthMm, gray, 255.0 / 4500);
+        cv::applyColorMap(gray, reference, cv::COLORMAP_VIRIDIS);
+        cv::cvtColor(reference, reference, cv::COLOR_BGR2RGB);
+        reference.setTo(cv::Scalar::all(0), gray == 0);
+        EXPECT_EQ(0, cv::norm(reference, rgb, cv::NORM_INF));
+      };
+      checkPreview(raw, rawRgb);
+      checkPreview(expected, rectRgb);
+    }
   }
 }

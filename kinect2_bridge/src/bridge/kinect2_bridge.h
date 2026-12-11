@@ -64,6 +64,11 @@ private:
     DEPTH_HD,
     DEPTH_QHD,
 
+    VIRIDIS_SD,
+    VIRIDIS_SD_RECT,
+    VIRIDIS_HD,
+    VIRIDIS_QHD,
+
     COLOR_SD_RECT,
     COLOR_HD,
     COLOR_HD_RECT,
@@ -77,6 +82,15 @@ private:
 
     COUNT
   };
+
+  static constexpr Image viridisView(Image depth)
+  {
+    return static_cast<Image>(VIRIDIS_SD + (depth - DEPTH_SD));
+  }
+  static bool needsDepth(const std::vector<bool> &status, Image depth)
+  {
+    return status[depth] || status[viridisView(depth)];
+  }
 
   using ImageMessages = std::vector<sensor_msgs::msg::Image::UniquePtr>;
 

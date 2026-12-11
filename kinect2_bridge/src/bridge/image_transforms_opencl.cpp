@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "image_transforms_opencl.h"
+#include "depth_viridis.h"
 #include "opencl_checks.h"
 
 #include <opencv2/imgproc.hpp>
@@ -169,9 +170,10 @@ void ImageTransformsOpenCL::color(const cl::CommandQueue &queue, const cl::Buffe
 }
 
 void ImageTransformsOpenCL::scalar(const cl::CommandQueue &queue, const cl::Buffer &input,
-                                   bool depth, cv::Mat *raw, cv::Mat *rectified, cl::Buffer *prepared, cl::Event *ready) const
+                                   bool depth, cv::Mat *raw, cv::Mat *rectified, cl::Buffer *prepared,
+                                   cl::Event *ready, cv::Mat *rawViridis, cv::Mat *rectifiedViridis) const
 {
-  if(!raw && !rectified && !prepared)
+  if(!raw && !rectified && !prepared && !rawViridis && !rectifiedViridis)
     return;
   cl::Buffer pixels;
   if(prepared)
@@ -185,10 +187,20 @@ void ImageTransformsOpenCL::scalar(const cl::CommandQueue &queue, const cl::Buff
   else
     pixels = output(context_, raw, ir_.size, CV_16UC1);
   auto rect = output(context_, rectified, ir_.size, CV_16UC1);
+  auto rawRgb = output(context_, rawViridis, ir_.size, CV_8UC3);
+  auto rectRgb = output(context_, rectifiedViridis, ir_.size, CV_8UC3);
+  cl::Buffer palette;
+  if(rawViridis || rectifiedViridis)
+  {
+    std::call_once(initViridis_, [&] { viridisTable_ = upload(depthViridisTable()); });
+    palette = viridisTable_;
+  }
   auto complete = dispatch(program_, queue, "scalar_view", ir_.size, input, static_cast<cl_int>(depth),
-           ir_.xy, ir_.fractions, depthNearest_, pixels, rect);
+           ir_.xy, ir_.fractions, depthNearest_, pixels, rect, palette, rawRgb, rectRgb);
   read(queue, pixels, raw);
   read(queue, rect, rectified);
+  read(queue, rawRgb, rawViridis);
+  read(queue, rectRgb, rectifiedViridis);
   if(prepared)
   {
     *prepared = std::move(pixels);

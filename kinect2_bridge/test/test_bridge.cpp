@@ -193,12 +193,13 @@ protected:
   std::shared_ptr<rclcpp::Node> node;
   std::unique_ptr<Kinect2BridgeTestDriver> bridge;
 
-  void makeBridge(int workers = 1, bool nativeColor = false)
+  void makeBridge(int workers = 1, bool nativeColor = false, bool viridis = false)
   {
     node.reset(); // finish unregistering the previous fixture node before reusing its name
     auto options = rclcpp::NodeOptions().append_parameter_override("worker_threads", workers)
                                        .append_parameter_override("publish_tf", true)
-                                       .append_parameter_override("publish_native_color", nativeColor);
+                                       .append_parameter_override("publish_native_color", nativeColor)
+                                       .append_parameter_override("publish_viridis", viridis);
 #ifdef DEPTH_REG_CPU
     options.append_parameter_override("reg_method", "cpu");
 #endif
@@ -832,6 +833,73 @@ TEST_F(BridgeTest, RegisteredDepthCarriesItsAcquisitionAndColorGeometryWithoutCo
     EXPECT_EQ("plumb_bob", registered->distortion_model);
     EXPECT_EQ(std::vector<double>(5, 0.0), registered->d);
   }
+}
+
+TEST_F(BridgeTest, ViridisCompanionsShareDepthGeometryAndFollowIndependentDemand)
+{
+  const std::vector<std::string> views{
+      "sd/image_depth", "sd/image_depth_rect", "qhd/image_depth_rect", "hd/image_depth_rect"};
+  makeBridge();
+  ASSERT_TRUE(bridge->start());
+  for(const auto &view : views)
+    EXPECT_EQ(0u, node->count_publishers("kinect2/" + view + "_viridis"));
+  bridge.reset();
+
+  makeBridge(1, false, true);
+  useCalibrationFixture();
+  ASSERT_TRUE(bridge->start());
+  fire(bridge->statusTimer());
+  ASSERT_FALSE(hardware.depth);
+  std::vector<rclcpp::Subscription<Image>::SharedPtr> previews;
+  for(const auto &view : views)
+  {
+    ASSERT_EQ(1u, node->count_publishers("kinect2/" + view + "_viridis"));
+    previews.push_back(subscribe<Image>(view + "_viridis"));
+  }
+  fire(bridge->statusTimer());
+  ASSERT_TRUE(hardware.depth);
+  ASSERT_FALSE(hardware.color);
+  depthPair(hardware, 2250);
+  for(const auto &preview : previews)
+  {
+    Image image;
+    ASSERT_TRUE(takeSample(preview, image));
+    EXPECT_EQ("rgb8", image.encoding);
+  }
+
+  std::vector<rclcpp::Subscription<Image>::SharedPtr> depths;
+  for(const auto &view : views)
+    depths.push_back(subscribe<Image>(view));
+  fire(bridge->statusTimer());
+  fire(bridge->frameTimer());
+  auto input = std::make_unique<TestFrame>(Frame::Depth, nullptr);
+  cv::Mat pixels(424, 512, CV_32F, input->data);
+  for(int x = 0; x < pixels.cols; ++x)
+    pixels.col(x).setTo(12 * x);
+  deliver(*hardware.depthListener, Frame::Ir, std::make_unique<TestFrame>(Frame::Ir, nullptr));
+  deliver(*hardware.depthListener, Frame::Depth, std::move(input));
+
+  for(size_t i = 0; i < views.size(); ++i)
+  {
+    SCOPED_TRACE(views[i]);
+    Image numeric, rgb;
+    ASSERT_TRUE(takeSample(depths[i], numeric));
+    ASSERT_TRUE(takeSample(previews[i], rgb));
+    ASSERT_EQ("16UC1", numeric.encoding);
+    EXPECT_EQ(numeric.header, rgb.header);
+    checkLayout(rgb, numeric.width, numeric.height, "rgb8", 3, numeric.header.frame_id.c_str());
+    cv::Mat millimetres(numeric.height, numeric.width, CV_16U, numeric.data.data());
+    cv::Mat gray, expected;
+    cv::convertScaleAbs(millimetres, gray, 255.0 / 4500);
+    cv::applyColorMap(gray, expected, cv::COLORMAP_VIRIDIS);
+    cv::cvtColor(expected, expected, cv::COLOR_BGR2RGB);
+    expected.setTo(cv::Scalar::all(0), gray == 0);
+    EXPECT_EQ(0, cv::norm(expected, cv::Mat(expected.size(), CV_8UC3, rgb.data.data()), cv::NORM_INF));
+  }
+  previews.clear();
+  depths.clear();
+  fire(bridge->statusTimer());
+  EXPECT_FALSE(hardware.depth);
 }
 
 class PausedRegistration : public DepthRegistration
