@@ -3,6 +3,6 @@
 
 #include <opencv2/core/mat.hpp>
 
-// Packed RGB triplets indexed by the original unsigned depth in millimetres.
+// Packed BGR triplets indexed by the original unsigned depth in millimetres.
 const cv::Mat &depthViridisTable();
-void renderDepthViridis(const cv::Mat &depth, cv::Mat &rgb);
+void renderDepthViridis(const cv::Mat &depth, cv::Mat &bgr);

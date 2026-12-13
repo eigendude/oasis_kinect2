@@ -187,8 +187,8 @@ void ImageTransformsOpenCL::scalar(const cl::CommandQueue &queue, const cl::Buff
   else
     pixels = output(context_, raw, ir_.size, CV_16UC1);
   auto rect = output(context_, rectified, ir_.size, CV_16UC1);
-  auto rawRgb = output(context_, rawViridis, ir_.size, CV_8UC3);
-  auto rectRgb = output(context_, rectifiedViridis, ir_.size, CV_8UC3);
+  auto rawBgr = output(context_, rawViridis, ir_.size, CV_8UC3);
+  auto rectBgr = output(context_, rectifiedViridis, ir_.size, CV_8UC3);
   cl::Buffer palette;
   if(rawViridis || rectifiedViridis)
   {
@@ -196,11 +196,11 @@ void ImageTransformsOpenCL::scalar(const cl::CommandQueue &queue, const cl::Buff
     palette = viridisTable_;
   }
   auto complete = dispatch(program_, queue, "scalar_view", ir_.size, input, static_cast<cl_int>(depth),
-           ir_.xy, ir_.fractions, depthNearest_, pixels, rect, palette, rawRgb, rectRgb);
+           ir_.xy, ir_.fractions, depthNearest_, pixels, rect, palette, rawBgr, rectBgr);
   read(queue, pixels, raw);
   read(queue, rect, rectified);
-  read(queue, rawRgb, rawViridis);
-  read(queue, rectRgb, rectifiedViridis);
+  read(queue, rawBgr, rawViridis);
+  read(queue, rectBgr, rectifiedViridis);
   if(prepared)
   {
     *prepared = std::move(pixels);

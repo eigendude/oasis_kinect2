@@ -54,17 +54,17 @@ inline uint sample16(global const float *src, int x, int y, int w, int h)
 kernel void scalar_view(global const float *src, int depth,
                         global const short2 *xy, global const ushort *fractions,
                         global const short2 *nearest, global ushort *raw, global ushort *rect,
-                        global const uchar *palette, global uchar *raw_rgb, global uchar *rect_rgb)
+                        global const uchar *palette, global uchar *raw_bgr, global uchar *rect_bgr)
 {
   int w = get_global_size(0), h = get_global_size(1);
   int x = get_global_id(0), y = get_global_id(1), index = y*w+x;
-  if(raw || raw_rgb)
+  if(raw || raw_bgr)
   {
     uint value = sample16(src,x,y,w,h);
     if(raw) raw[index] = value;
-    if(raw_rgb) vstore3(vload3(value, palette), index, raw_rgb);
+    if(raw_bgr) vstore3(vload3(value, palette), index, raw_bgr);
   }
-  if(!rect && !rect_rgb) return;
+  if(!rect && !rect_bgr) return;
   int2 uv = convert_int2(xy[index]);
   int u = uv.x, v = uv.y;
   uint f = fractions[index], ax = f & 31u, ay = (f >> 5) & 31u;
@@ -73,7 +73,7 @@ kernel void scalar_view(global const float *src, int depth,
     int2 n = convert_int2(nearest[index]);
     uint value = sample16(src,n.x,n.y,w,h);
     if(rect) rect[index] = value;
-    if(rect_rgb) vstore3(vload3(value, palette), index, rect_rgb);
+    if(rect_bgr) vstore3(vload3(value, palette), index, rect_bgr);
   }
   else
   {

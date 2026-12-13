@@ -864,7 +864,7 @@ TEST_F(BridgeTest, ViridisCompanionsShareDepthGeometryAndFollowIndependentDemand
   {
     Image image;
     ASSERT_TRUE(takeSample(preview, image));
-    EXPECT_EQ("rgb8", image.encoding);
+    EXPECT_EQ("bgr8", image.encoding);
   }
 
   std::vector<rclcpp::Subscription<Image>::SharedPtr> depths;
@@ -882,19 +882,18 @@ TEST_F(BridgeTest, ViridisCompanionsShareDepthGeometryAndFollowIndependentDemand
   for(size_t i = 0; i < views.size(); ++i)
   {
     SCOPED_TRACE(views[i]);
-    Image numeric, rgb;
+    Image numeric, bgr;
     ASSERT_TRUE(takeSample(depths[i], numeric));
-    ASSERT_TRUE(takeSample(previews[i], rgb));
+    ASSERT_TRUE(takeSample(previews[i], bgr));
     ASSERT_EQ("16UC1", numeric.encoding);
-    EXPECT_EQ(numeric.header, rgb.header);
-    checkLayout(rgb, numeric.width, numeric.height, "rgb8", 3, numeric.header.frame_id.c_str());
+    EXPECT_EQ(numeric.header, bgr.header);
+    checkLayout(bgr, numeric.width, numeric.height, "bgr8", 3, numeric.header.frame_id.c_str());
     cv::Mat millimetres(numeric.height, numeric.width, CV_16U, numeric.data.data());
     cv::Mat gray, expected;
     cv::convertScaleAbs(millimetres, gray, 255.0 / 4500);
     cv::applyColorMap(gray, expected, cv::COLORMAP_VIRIDIS);
-    cv::cvtColor(expected, expected, cv::COLOR_BGR2RGB);
     expected.setTo(cv::Scalar::all(0), gray == 0);
-    EXPECT_EQ(0, cv::norm(expected, cv::Mat(expected.size(), CV_8UC3, rgb.data.data()), cv::NORM_INF));
+    EXPECT_EQ(0, cv::norm(expected, cv::Mat(expected.size(), CV_8UC3, bgr.data.data()), cv::NORM_INF));
   }
   previews.clear();
   depths.clear();

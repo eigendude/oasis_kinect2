@@ -35,13 +35,13 @@ Depth pixels are unsigned 16-bit millimetres. Zero means invalid or missing
 depth. IR pixels represent unsigned 16-bit intensity. Preserve these values
 when decoding. Monochrome color-camera views use `mono8`.
 
-Set the startup parameter `publish_viridis:=true` to advertise an `rgb8`
+Set the startup parameter `publish_viridis:=true` to advertise a `bgr8`
 preview beside each of the four depth views. Append `_viridis` to the base
 image name, for example `hd/image_depth_rect_viridis` or
 `sd/image_depth_viridis`. A preview uses its depth image's timestamp,
 optical frame and CameraInfo. It maps millimetres linearly onto OpenCV's
 256 Viridis colors through 4.5 m, with the zero bin black and longer
-ranges clamped to the final color. Raw RGB and `compressed` color
+ranges clamped to the final color. Raw BGR and `compressed` color
 transport are available. Each preview activates independently when it
 has a subscriber, including when the numerical depth view is idle.
 

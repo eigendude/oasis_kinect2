@@ -1639,7 +1639,6 @@ const char *Kinect2Bridge::imageEncoding(const Image type)
   case VIRIDIS_SD_RECT:
   case VIRIDIS_HD:
   case VIRIDIS_QHD:
-    return sensor_msgs::image_encodings::RGB8;
   case COLOR_SD_RECT:
   case COLOR_HD:
   case COLOR_HD_RECT:
