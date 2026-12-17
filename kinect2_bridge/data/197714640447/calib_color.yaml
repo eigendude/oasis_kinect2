@@ -1,0 +1,16 @@
+%YAML:1.0
+---
+# Fit to mirrored factory registration for Kinect 197714640447, 0.6 to 4.5 m.
+cameraMatrix: !!opencv-matrix
+   rows: 3
+   cols: 3
+   dt: d
+   data: [ 1066.9151585014629, 0., 955.50817987894607, 0.,
+       1066.3272937567649, 534.79818368062195, 0., 0., 1. ]
+distortionCoefficients: !!opencv-matrix
+   rows: 1
+   cols: 5
+   dt: d
+   data: [ 0.0099130464173506853, 0.0040588007668172672,
+       -0.00054865467780914115, 0.00097251344369230495,
+       -0.01217882406373263 ]
